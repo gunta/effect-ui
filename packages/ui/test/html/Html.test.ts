@@ -143,13 +143,15 @@ describe("Html", () => {
         "refKey",
         "tag"
       ]
+      // The fields most builders leave unset share one record, `~rare`.
       const builder = [
-        ...node.filter((key) => key !== "attrs" && key !== "props"),
         "content",
         "elementAttrs",
+        "elementKey",
         "elementProps",
-        "hooks",
-        "removals"
+        "handlers",
+        "tag",
+        "~rare"
       ].sort()
       assert.deepStrictEqual(
         Object.keys(h.form.attr("method", "post")).sort(),
