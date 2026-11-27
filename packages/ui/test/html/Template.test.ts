@@ -3,7 +3,7 @@ import { UiSchema, View } from "@effect/ui"
 import { BrowserHost, Html, HtmlServer } from "@effect/ui/html"
 import * as HtmlHydrate from "@effect/ui/html/HtmlHydrate"
 import { assert, describe, it } from "@effect/vitest"
-import { Effect, Schema } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { collectGarbage } from "../utils/gc.ts"
 
 // `Html.template` rows, shown with `h.list`: the browser host copies a row's
@@ -701,6 +701,86 @@ describe("Html.template", { concurrent: false }, () => {
       buttons[0]!.click()
       yield* tick
       assert.deepStrictEqual(root.model()!.seen, ["select 1", "select 1"])
+    }).pipe(Effect.scoped))
+
+  it.effect("a pointer move that a row's handler slot leaves out goes on to the element around the row", () =>
+    Effect.gen(function*() {
+      const Cell = Html.template<string, { readonly move: string | undefined }>(
+        // `undefined` leaves the handler out, as it leaves an attribute out.
+        (h, $) => h.span.on("pointermove", $.move as string).children("cell")
+      )
+      const Grid = Html.component({
+        name: "Grid",
+        model: Schema.Array(Schema.String),
+        message: Schema.String
+      }).make({
+        init: (): ReadonlyArray<string> => [],
+        update: ($, message) => [...$.model, message],
+        view: (h) =>
+          h.div.on("pointermove", "around").children(
+            Cell({ move: undefined }),
+            Cell({ move: "cell" })
+          )
+      })
+      const app = yield* container
+      const root = yield* BrowserHost.mountEffect(Grid, {}, app)
+      const move = (element: Element) =>
+        element.dispatchEvent(
+          new PointerEvent("pointermove", {
+            bubbles: true,
+            pointerId: 1,
+            pointerType: "mouse"
+          })
+        )
+      const [none, cell] = app.querySelectorAll("span")
+      move(none!)
+      yield* tick
+      move(cell!)
+      yield* tick
+      assert.deepStrictEqual(root.model(), ["around", "cell"])
+    }).pipe(Effect.scoped))
+
+  it.effect("a click in a template row of a root nested in another root's template reaches each root's handler once", () =>
+    Effect.gen(function*() {
+      const Button = Html.template<"Add", {
+        readonly add: "Add"
+        readonly label: string
+      }>((h, $) => h.button.on("click", $.add).children($.label))
+      const Counter = Html.component({
+        name: "TemplateNestedCounter",
+        model: Schema.Number,
+        message: Schema.Literal("Add")
+      }).make({
+        init: () => 0,
+        update: ($) => $.model + 1,
+        view: (_, count) => Button({ add: "Add", label: String(count) })
+      })
+      const Widget = Html.customElement({ tag: "template-nested-counter" })
+      const Frame = Html.template<"Add", {
+        readonly add: "Add"
+        readonly content: ReadonlyArray<View.Node<"Add">>
+      }>((h, $) => h.div.on("click", $.add).children($.content))
+      const Outer = Html.component({
+        name: "TemplateOuter",
+        model: Schema.Number,
+        message: Schema.Literal("Add")
+      }).make({
+        init: () => 0,
+        update: ($) => $.model + 1,
+        view: (h) => Frame({ add: "Add", content: [View.toNode(Widget(h))] })
+      })
+      yield* Layer.build(
+        BrowserHost.defineElement("template-nested-counter", Counter, {
+          props: {}
+        })
+      )
+      const app = yield* container
+      const root = yield* BrowserHost.mountEffect(Outer, {}, app)
+      const inner = app.querySelector("button")!
+      inner.click()
+      yield* tick
+      assert.strictEqual(inner.textContent, "1")
+      assert.strictEqual(root.model(), 1)
     }).pipe(Effect.scoped))
 
   it.effect("a handler slot sends false and null as on does", () =>
