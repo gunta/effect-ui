@@ -1,0 +1,16 @@
+{
+  "framework": "effect-ui-v0.0.0-5ccb425-keyed",
+  "keyed": true,
+  "benchmark": "41_size-uncompressed",
+  "type": "size",
+  "values": {
+    "DEFAULT": {
+      "min": 198,
+      "max": 198,
+      "median": 198,
+      "mean": 198,
+      "stddev": null,
+      "values": [198]
+    }
+  }
+}

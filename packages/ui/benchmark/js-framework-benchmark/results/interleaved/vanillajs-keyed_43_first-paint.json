@@ -1,0 +1,16 @@
+{
+  "framework": "vanillajs-keyed",
+  "keyed": true,
+  "benchmark": "43_first-paint",
+  "type": "size",
+  "values": {
+    "DEFAULT": {
+      "min": 105,
+      "max": 105,
+      "median": 105,
+      "mean": 105,
+      "stddev": null,
+      "values": [105]
+    }
+  }
+}

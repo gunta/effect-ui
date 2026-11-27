@@ -1,0 +1,16 @@
+{
+  "framework": "foldkit-v0.171.0-keyed",
+  "keyed": true,
+  "benchmark": "21_ready-memory",
+  "type": "memory",
+  "values": {
+    "DEFAULT": {
+      "min": 2.2879562377929688,
+      "max": 2.2879562377929688,
+      "median": 2.2879562377929688,
+      "mean": 2.2879562377929688,
+      "stddev": null,
+      "values": [2.2879562377929688]
+    }
+  }
+}
