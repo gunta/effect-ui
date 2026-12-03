@@ -1,0 +1,16 @@
+{
+  "framework": "vanillajs-keyed",
+  "keyed": true,
+  "benchmark": "25_run-clear-memory",
+  "type": "memory",
+  "values": {
+    "DEFAULT": {
+      "min": 0.6517581939697266,
+      "max": 0.6517581939697266,
+      "median": 0.6517581939697266,
+      "mean": 0.6517581939697266,
+      "stddev": null,
+      "values": [0.6517581939697266]
+    }
+  }
+}

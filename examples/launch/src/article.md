@@ -126,7 +126,7 @@ Effect UI renders through a host instead of tying Components to the browser DOM.
 
 ## Performance
 
-In [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark), Effect UI took 4.12× as much JavaScript time as vanilla JavaScript across nine operations (geometric mean). On the same machine, the Effect UI benchmark app reached first paint in 381 ms and used 4.1 MB of memory with 1,000 rows.
+In [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark), Effect UI took 1.69× as much JavaScript time as vanilla JavaScript across nine operations (geometric mean). On the same machine, the Effect UI benchmark app reached first paint in 498 ms and used 3.0 MB of memory with 1,000 rows.
 
 ::PerformanceChart
 

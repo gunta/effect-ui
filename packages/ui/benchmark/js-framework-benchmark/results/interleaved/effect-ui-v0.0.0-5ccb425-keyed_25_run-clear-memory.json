@@ -1,0 +1,16 @@
+{
+  "framework": "effect-ui-v0.0.0-5ccb425-keyed",
+  "keyed": true,
+  "benchmark": "25_run-clear-memory",
+  "type": "memory",
+  "values": {
+    "DEFAULT": {
+      "min": 1.5965118408203125,
+      "max": 1.5965118408203125,
+      "median": 1.5965118408203125,
+      "mean": 1.5965118408203125,
+      "stddev": null,
+      "values": [1.5965118408203125]
+    }
+  }
+}
