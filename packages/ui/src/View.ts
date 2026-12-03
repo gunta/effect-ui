@@ -1887,8 +1887,11 @@ export class ElementBuilder<
     handler: Handler<Msg, Handlers[K]>,
     options?: EventOptions | undefined
   ): this {
-    const own = ownFields(this)
-    let eventOptions = own.eventOptions
+    // Inside a part's forward hook, the handler joins the part's layer.
+    const rare = this["~rare"]
+    const own = rare.layer === undefined ? undefined : rare.owned[rare.layer]!
+    const was = own === undefined ? rare.eventOptions : own.eventOptions
+    let eventOptions = was
     if (eventOptions === noFields) {
       if (options !== undefined) {
         eventOptions = assoc(eventOptions, event, options)
@@ -1896,17 +1899,16 @@ export class ElementBuilder<
     } else if (options !== undefined || Object.hasOwn(eventOptions, event)) {
       eventOptions = withEntry(eventOptions, event, options)
     }
-    const handlers = assoc(own.handlers, event, handler)
-    if (this["~rare"].layer !== undefined) {
-      return withOwnFields(this, { handlers, eventOptions })
+    if (own !== undefined) {
+      return withOwnFields(this, {
+        handlers: assoc(own.handlers, event, handler),
+        eventOptions
+      })
     }
-    // Outside a part's forward hook, the usual case: `~rare` is copied only
-    // when the event options change.
+    // The usual case: `~rare` is copied only when the event options change.
     const out = copyBuilder(this) as Mutable<this>
-    out.handlers = handlers
-    if (eventOptions !== own.eventOptions) {
-      setRare(out, "eventOptions", eventOptions)
-    }
+    out.handlers = assoc(this.handlers, event, handler)
+    if (eventOptions !== was) setRare(out, "eventOptions", eventOptions)
     return out
   }
   /**
@@ -1927,7 +1929,7 @@ export class ElementBuilder<
    */
   attr(name: string, value: string | undefined): this {
     const attrs = this.elementAttrs
-    const removals = this.removals
+    const removals = this["~rare"].removals
     // A `shorthand` is a function whose chain methods must return a plain builder.
     if (
       value === undefined && removals === undefined &&
@@ -2971,12 +2973,14 @@ export type Running = (name: string, groupKey: string | undefined) => boolean
 const notRunning: Running = () => false
 
 class HelperImpl<Msg, Props> implements Helper<Msg, Props> {
-  readonly props: Props
-  readonly elements: Vocabulary<any> | undefined
-  readonly runningFn: Running
+  // Declared only: a declared field is defined by a function of its own
+  // before the constructor runs, and a view makes a helper on every render.
+  declare readonly props: Props
+  declare readonly elements: Vocabulary<any> | undefined
+  declare readonly runningFn: Running
   /** The instance's path, or the instance, whose path is read only when `id` is called. */
-  readonly at: string | PathSource
-  readonly store: LazyStore | undefined
+  declare readonly at: string | PathSource
+  declare readonly store: LazyStore | undefined
   constructor(
     props: Props,
     elements: Vocabulary<any> | undefined,

@@ -248,6 +248,8 @@ export interface Tree {
   readonly init: (inst: Instance) => Next
   readonly onEmit?: ((event: unknown) => unknown) | undefined
   readonly log?: Recorder | undefined
+  /** `false` when `log` has no use for renders starting and ending: they aren't logged then. */
+  readonly logsRenders?: boolean | undefined
   readonly fallback?:
     | ((cause: Cause.Cause<unknown>) => View.Node<any, any>)
     | undefined
@@ -883,8 +885,9 @@ const byPathLength = (a: Instance, b: Instance): number =>
   b.path.length - a.path.length
 
 const renderDirty = (inst: Instance): void => {
-  const log = inst.tree.log
-  inst.tree.drew = true
+  const tree = inst.tree
+  const log = tree.logsRenders === false ? undefined : tree.log
+  tree.drew = true
   if (log !== undefined) log(inst, rendering)
   render(inst)
   if (log !== undefined) log(inst, rendered)
@@ -1173,6 +1176,11 @@ export const place = (
 }
 
 const remove = (inst: Instance, parent: unknown, rec: Rec): void => {
+  if (rec.node !== undefined) {
+    release(inst, rec)
+    inst.tree.host.remove(parent, rec.node)
+    return
+  }
   const nodes = nodesOf(rec, [])
   release(inst, rec)
   for (const node of nodes) inst.tree.host.remove(parent, node)
@@ -2008,8 +2016,12 @@ const patchKids = (
   if (olds === undefined) {
     if (views.length > 0) rec.kids = createAll(inst, node, views)
   } else if (views.length === 0) {
-    for (let index = 0; index < olds.length; index++) {
-      release(inst, olds[index]!)
+    // `release` has nothing to do in an instance with nothing live in it,
+    // such as a plain list's: not called for each of its rows then.
+    if (inst.live > 0) {
+      for (let index = 0; index < olds.length; index++) {
+        release(inst, olds[index]!)
+      }
     }
     if (host.clear !== undefined) host.clear(node)
     else {for (let index = 0; index < olds.length; index++) {
@@ -2267,8 +2279,10 @@ const patchList = (
   }
   if (gone !== undefined) {
     if (whole && gone.length === olds.length && host.clear !== undefined) {
-      for (let index = 0; index < olds.length; index++) {
-        release(inst, olds[index]!)
+      if (inst.live > 0) {
+        for (let index = 0; index < olds.length; index++) {
+          release(inst, olds[index]!)
+        }
       }
       host.clear(parent)
     } else for (const old of gone) remove(inst, parent, old)
@@ -2410,6 +2424,7 @@ export interface Options {
   readonly path?: string | undefined
   readonly context?: Context.Context<any> | undefined
   readonly log?: Recorder | undefined
+  readonly logsRenders?: Tree["logsRenders"]
   readonly fallback?: Tree["fallback"]
   readonly init?: Tree["init"] | undefined
   readonly onEmit?: Tree["onEmit"]

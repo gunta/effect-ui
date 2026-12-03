@@ -998,11 +998,15 @@ export const makeHost = (
     createContainer: () => document.createDocumentFragment(),
     controlled,
     runsMounts: true,
+    // Runs after every render: each set is walked only when it holds
+    // something, as `for...of` makes an iterator even for an empty one.
     commit() {
-      for (const dialog of shown) {
-        if (dialog.open && dialog.isConnected) continue
-        unmodal(dialog)
-        shown.delete(dialog)
+      if (shown.size > 0) {
+        for (const dialog of shown) {
+          if (dialog.open && dialog.isConnected) continue
+          unmodal(dialog)
+          shown.delete(dialog)
+        }
       }
       if (modalWanted.size > 0) {
         for (const dialog of inOrder([...modalWanted])) {
@@ -1010,11 +1014,13 @@ export const makeHost = (
           else if (!held) showDialog(dialog, "modal")
         }
       }
-      for (const element of manualPopovers) {
-        if (!element.isConnected) manualPopovers.delete(element)
-        else if (written.get(element)?.get("popoverOpen") === true) {
-          popoversToShow.add(element)
-        } else applyPopover(element, false)
+      if (manualPopovers.size > 0) {
+        for (const element of manualPopovers) {
+          if (!element.isConnected) manualPopovers.delete(element)
+          else if (written.get(element)?.get("popoverOpen") === true) {
+            popoversToShow.add(element)
+          } else applyPopover(element, false)
+        }
       }
       if (popoversToShow.size > 0) {
         const popovers = inOrder([...popoversToShow])
