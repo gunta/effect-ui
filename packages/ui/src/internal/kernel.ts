@@ -1407,22 +1407,29 @@ const setProps = (
  * Creates `views` and places them in `parent`, each after the one before. A
  * view of the same shape as the one before it is built from a copy of that
  * one's host nodes.
+ *
+ * @internal
  */
-const createAll = (
+export const createAll = (
   inst: Instance,
   parent: unknown,
-  views: ReadonlyArray<View.Node<any, any>>
+  views: ReadonlyArray<View.Node<any, any>>,
+  from = 0,
+  to = views.length,
+  before: unknown = null
 ): Array<Rec> => {
   const host = inst.tree.host
-  const kids: Array<Rec> = new Array(views.length)
+  const kids: Array<Rec> = new Array(to - from)
   let like: Rec | undefined
-  for (let index = 0; index < views.length; index++) {
+  for (let index = from; index < to; index++) {
     const view = views[index]!
     const copy = like === undefined ? undefined : createLike(inst, like, view)
-    if (copy !== undefined) place(host, parent, kids[index] = copy, null)
-    else {
-      const made = kids[index] = create(inst, view)
-      place(host, parent, made, null)
+    if (copy !== undefined) {
+      place(host, parent, kids[index - from] = copy, before)
+    } else {
+      const made = kids[index - from] = create(inst, view)
+      if (made.node !== undefined) host.insert(parent, made.node, before)
+      else place(host, parent, made, before)
       like = host.clone !== undefined && copies(made.v) ? made : undefined
     }
   }
@@ -1960,9 +1967,44 @@ const patchElement = (
       prev.handlers === View.noFields && prev.eventOptions === View.noFields
     )
   }
-  const views = view.children
-  const olds = rec.kids === unmade ? kidsOf(rec, prev) : rec.kids
+  patchKids(inst, rec, node, prev, view.children)
+  patchRest(inst, rec, node, prev, view)
+}
+
+// Patches `rec`'s kids, made for `prev.children`, to `views`, in `node`. The
+// kids are made: `patchElement` makes a copied row's first.
+const patchKids = (
+  inst: Instance,
+  rec: Rec,
+  node: unknown,
+  prev: View.Element<any, any>,
+  views: ReadonlyArray<View.Node<any, any>>
+): void => {
+  const host = inst.tree.host
+  const before = prev.children
+  // The same children, such as a list `h.list` gave again, are the same
+  // nodes: nothing in them to patch, unless properties are set again.
+  if (
+    views === before && views.length > 0 &&
+    inst.tree.restores !== true
+  ) return
+  const olds = rec.kids
   if (dev && views.length > 1) checkKeys(inst.path, views)
+  // Children `h.list` gave, which say how they changed: only those nodes.
+  const hint = olds === undefined ? undefined : View.takeListHint(views)
+  if (
+    hint !== undefined && views.length > 0 && hint.base === before &&
+    olds!.length === hint.base.length &&
+    inst.tree.restores !== true
+  ) {
+    if (hint.changed === undefined) {
+      if (hint.traded !== undefined) {
+        patchTraded(inst, node, olds!, views, hint.start, hint.traded)
+      } else rec.kids = patchSplice(inst, node, olds!, views, hint)
+      return
+    }
+    if (patchChanged(inst, olds!, views, hint.changed)) return
+  }
   if (olds === undefined) {
     if (views.length > 0) rec.kids = createAll(inst, node, views)
   } else if (views.length === 0) {
@@ -1987,6 +2029,96 @@ const patchElement = (
       patchElement(inst, old, old.v, next)
     } else olds[0] = patch(inst, old, next)
   } else rec.kids = patchList(inst, node, olds, views, null, true)
+}
+
+// Patches only the kids at `changed`, the indexes where a list `h.list` gave
+// differs from the one before: each in its place, so only if each still
+// pairs with the one there. Whether it did.
+const patchChanged = (
+  inst: Instance,
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  changed: ReadonlyArray<number>
+): boolean => {
+  // A kid that doesn't pair stops it: the ones before it are patched, and
+  // `patchList`, which takes over, keeps them as they are.
+  for (let index = 0; index < changed.length; index++) {
+    const at = changed[index]!
+    const old = olds[at]!
+    const prev = old.v
+    const view = views[at]!
+    if (prev === view) continue
+    if (!pairs(prev, view)) return false
+    olds[at] = patchPaired(inst, old, prev, view)
+  }
+  return true
+}
+
+// Patches the kids of an element whose children were a list `h.list` gave
+// with the nodes at `start` and `end` traded, the rest as they were: those
+// two records trade places in `olds`, which the element keeps, and their
+// nodes move, only one of them if they're neighbours, as `patchSwap` does.
+const patchTraded = (
+  inst: Instance,
+  parent: unknown,
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  start: number,
+  end: number
+): void => {
+  // `patch` keeps a node given again as it was: a tree that restores
+  // properties doesn't take this path.
+  const last = olds[start]!
+  olds[start] = patch(inst, olds[end]!, views[start]!)
+  olds[end] = patch(inst, last, views[end]!)
+  moveTraded(inst.tree.host, parent, olds, start, end, null)
+}
+
+// Patches the kids of an element whose children were a list `h.list` gave
+// with nodes inserted or removed in one place, as `splice` says: only those
+// are created or removed, and the rest keep their records and nodes.
+const patchSplice = (
+  inst: Instance,
+  parent: unknown,
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  splice: View.ListHint
+): Array<Rec> => {
+  const { added, removed, start } = splice
+  for (let index = start; index < start + removed; index++) {
+    remove(inst, parent, olds[index]!)
+  }
+  if (added === 0) {
+    const out = olds.slice()
+    out.splice(start, removed)
+    return out
+  }
+  const made = createAll(
+    inst,
+    parent,
+    views,
+    start,
+    start + added,
+    start < olds.length ? nodeOf(olds[start]!) : null
+  )
+  const out: Array<Rec> = new Array(views.length)
+  for (let index = 0; index < start; index++) out[index] = olds[index]!
+  for (let index = 0; index < added; index++) out[start + index] = made[index]!
+  for (let index = start + added; index < views.length; index++) {
+    out[index] = olds[index - added]!
+  }
+  return out
+}
+
+// What `patchElement` does after the children: properties and the mount.
+const patchRest = (
+  inst: Instance,
+  rec: Rec,
+  node: unknown,
+  prev: View.Element<any, any>,
+  view: View.Element<any, any>
+): void => {
+  const host = inst.tree.host
   // After the children, so a select's value wins over its options'.
   if (
     prev.props !== view.props ||
@@ -2067,7 +2199,10 @@ const patchList = (
   while (start <= oldEnd && start <= end) {
     const prev = olds[oldEnd]!.v
     const view = views[end]!
-    if (prev !== view && !pairs(prev, view)) break
+    if (prev === view) {
+      // Kept as it is, so set here: the loop after the middle skips it.
+      if (kept) out[end] = olds[oldEnd]!
+    } else if (!pairs(prev, view)) break
     oldEnd--
     end--
   }
@@ -2143,6 +2278,7 @@ const patchList = (
     index < views.length;
     index++
   ) {
+    if (out[index] !== undefined) continue
     const old = olds[index + shift]!
     const view = views[index]!
     out[index] = old.v === view && kept ? old : patch(inst, old, view)

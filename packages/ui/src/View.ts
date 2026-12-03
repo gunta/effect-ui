@@ -1029,6 +1029,8 @@ export const withContent = <B extends ElementBuilder<any, any, any, any>>(
   out.content = content === undefined
     ? (inputs.length === 0
       ? noChildren
+      : inputs.length === 1 && isList(inputs[0])
+      ? inputs[0]
       : childrenOf(inputs as Array<Input<any, any>>))
     : inputs.length === 0
     ? content
@@ -2569,6 +2571,53 @@ export interface HelperBase<Msg, Props> {
     fn: (h: H, ...args: A) => C,
     ...args: A
   ): Node<Msg, Requirements<C>>
+  /**
+   * The nodes `render` builds for `items`, each built again only when its
+   * item, or whether it's the selected one, changes: what a keyed list of
+   * rows, one of which may be selected, renders with.
+   *
+   * **Details**
+   *
+   * `key` names an item; `selected`, if given, is the key of the selected
+   * one, and `render` is told whether its item is it. An item is the same as
+   * the last render's when it's the same value, compared with `===`, so a
+   * Model that keeps the items it doesn't change keeps their nodes. `key`
+   * must give an item the same key on every render, as the keys of any keyed
+   * list do: it may be a new function each time, but one that names the
+   * items differently, such as by another field, keeps the last render's
+   * nodes and selection for items that didn't change. Show such a list under
+   * another `render`, or with new items.
+   *
+   * When `items` and `selected` are both the ones of the last render, the
+   * result is the last render's array, and the runtime skips the list. When
+   * only `selected` changes, only the rows that gain or lose it are built.
+   * `render` must depend only on its arguments, as `h.lazy`'s `fn` does, and
+   * should be declared outside the view: it tells lists apart, so a view that
+   * shows two lists gives each its own.
+   *
+   * **Example** (A table whose rows can be selected)
+   *
+   * ```ts
+   * import type { Html } from "@effect/ui/html"
+   *
+   * type Row = { readonly id: number; readonly label: string }
+   *
+   * const row = <M>(h: Html.H<M>, row: Row, selected: boolean) =>
+   *   h.tr.key(String(row.id)).class(selected && "danger").children(row.label)
+   *
+   * const rows = <M>(h: Html.H<M>, rows: ReadonlyArray<Row>, selected: number) =>
+   *   h.tbody.children(h.list(rows, { key: (row) => row.id, selected }, row))
+   * ```
+   */
+  list<H, A, K, C extends Content<Msg, any>>(
+    this: H,
+    items: ReadonlyArray<A>,
+    options: {
+      readonly key: (item: A) => K
+      readonly selected?: K | undefined
+    },
+    render: (h: H, item: A, selected: boolean) => C
+  ): ReadonlyArray<Node<Msg, Requirements<C>>>
 }
 
 /**
@@ -2579,6 +2628,8 @@ export interface HelperBase<Msg, Props> {
  */
 export class Lazies {
   entries = new Map<unknown, LazyEntry>()
+  /** What `h.list` keeps, by its `render` function. */
+  lists: Map<Function, ListState> | undefined = undefined
   /** The render the entries were last used in, and how many were. */
   round = 1
   used = 0
@@ -2588,9 +2639,22 @@ export class Lazies {
     fn: Function,
     args: ReadonlyArray<unknown>
   ) => void
+  /** How many lists this render showed. */
+  listsUsed = 0
   begin(): void {
     this.round++
     this.used = 0
+    this.listsUsed = 0
+  }
+  /** Drops the lists this render didn't show. */
+  endLists(): void {
+    const lists = this.lists
+    // A render that showed every list it kept, the usual case, has none to drop.
+    if (lists === undefined || lists.size === this.listsUsed) return
+    const round = this.round
+    lists.forEach((state, render) => {
+      if (state.round !== round) lists.delete(render)
+    })
   }
   /**
    * Drops the entries renders haven't used, such as a removed row's, once
@@ -2621,6 +2685,202 @@ export class Lazies {
   }
 }
 
+interface ListState {
+  items: ReadonlyArray<unknown>
+  selected: unknown
+  nodes: Array<Node<any, any>>
+  /** The index of each key in `items`, made when a selection first changes. */
+  at: Map<unknown, number> | undefined
+  round: number
+}
+
+/**
+ * The arrays `h.list` returns: nodes as `children` would make them, which an
+ * element takes as they are, so a list given again is the same array.
+ */
+const lists = new WeakSet<ReadonlyArray<unknown>>()
+
+/**
+ * How an array `h.list` returned differs from the one it returned before,
+ * `base`, when a runtime patching one in place of the other needs to look at
+ * a few of its nodes only: the indexes in `changed`, the two being of one
+ * length, or, when `changed` is `undefined`, `removed` nodes taken out at
+ * `start` and `added` new ones put in there, with nothing else changed.
+ *
+ * @internal
+ */
+export interface ListHint {
+  readonly base: ReadonlyArray<unknown>
+  readonly changed: ReadonlyArray<number> | undefined
+  readonly start: number
+  readonly removed: number
+  readonly added: number
+  /**
+   * With `changed` `undefined`, the index of the node that traded places
+   * with the one at `start`, nothing else changed: `removed` and `added`
+   * are 0 then.
+   */
+  readonly traded: number | undefined
+}
+
+const hints = new WeakMap<ReadonlyArray<unknown>, ListHint>()
+
+/**
+ * The hint for `nodes`, taken: a hint holds the array before, which would
+ * hold the one before it through its own hint, so each is read once.
+ *
+ * @internal
+ */
+export const takeListHint = (
+  nodes: ReadonlyArray<unknown>
+): ListHint | undefined => {
+  const hint = hints.get(nodes)
+  if (hint !== undefined) hints.delete(nodes)
+  return hint
+}
+
+const changedHint = (
+  base: ReadonlyArray<unknown>,
+  changed: ReadonlyArray<number>
+): ListHint => ({
+  base,
+  changed,
+  start: 0,
+  removed: 0,
+  added: 0,
+  traded: undefined
+})
+
+/**
+ * `h.list`'s nodes for `items` when they are as many as the last render's,
+ * with the same keys in the same order, and some changed in place: the last
+ * render's nodes with those built again. `undefined` as soon as a key
+ * differs, as when rows move. Only called when the selection didn't change.
+ */
+const inPlaceOf = (
+  state: ListState,
+  items: ReadonlyArray<unknown>,
+  key: (item: unknown) => unknown,
+  selected: unknown,
+  make: (item: unknown, chosen: boolean) => Node<any, any>
+): Array<Node<any, any>> | undefined => {
+  const before = state.items
+  const nodes = state.nodes
+  let out: Array<Node<any, any>> | undefined
+  let changed: Array<number> | undefined
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index]
+    if (before[index] === item) continue
+    const itemKey = key(item)
+    if (key(before[index]) !== itemKey) {
+      return out === undefined ? tradedOf(state, items, index) : undefined
+    }
+    ;(out ??= nodes.slice())[index] = make(
+      item,
+      selected !== undefined && itemKey === selected
+    )
+    ;(changed ??= []).push(index)
+  }
+  if (out === undefined) return nodes
+  hints.set(out, changedHint(nodes, changed!))
+  return out
+}
+
+/**
+ * `h.list`'s nodes for `items` when the item at `from`, the first that
+ * differs from the last render's, traded places with one after it, and the
+ * rest are the same values where they were, as when a row moves up or down
+ * one: the last render's nodes with those two traded. `undefined` for any
+ * other change.
+ */
+const tradedOf = (
+  state: ListState,
+  items: ReadonlyArray<unknown>,
+  from: number
+): Array<Node<any, any>> | undefined => {
+  const before = state.items
+  let to = items.length - 1
+  while (to > from && before[to] === items[to]) to--
+  if (to === from || before[from] !== items[to] || before[to] !== items[from]) {
+    return undefined
+  }
+  for (let index = from + 1; index < to; index++) {
+    if (before[index] !== items[index]) return undefined
+  }
+  const nodes = state.nodes
+  const out = nodes.slice()
+  out[from] = nodes[to]!
+  out[to] = nodes[from]!
+  hints.set(out, {
+    base: nodes,
+    changed: undefined,
+    start: from,
+    removed: 0,
+    added: 0,
+    traded: to
+  })
+  return out
+}
+
+/**
+ * `h.list`'s nodes for `items` when they are the last render's items with
+ * some inserted, or some removed, in one place, and the rest the same values
+ * in the same order: the last render's nodes with the new ones put in, or
+ * the old ones taken out. `undefined` for any other change. Only called when
+ * the selection didn't change, so a kept item's node is still right.
+ */
+const spliceOf = (
+  state: ListState,
+  items: ReadonlyArray<unknown>,
+  build: (item: unknown) => Node<any, any>
+): Array<Node<any, any>> | undefined => {
+  const before = state.items
+  const nodes = state.nodes
+  const shorter = Math.min(before.length, items.length)
+  let start = 0
+  while (start < shorter && before[start] === items[start]) start++
+  let kept = 0
+  while (
+    kept < shorter - start &&
+    before[before.length - 1 - kept] === items[items.length - 1 - kept]
+  ) kept++
+  const removed = before.length - start - kept
+  const added = items.length - start - kept
+  if (removed > 0 && added > 0) return undefined
+  if (removed === 0 && added === 0) return nodes
+  // An empty list needs no hint: a runtime removes everything.
+  if (items.length === 0) return []
+  let out: Array<Node<any, any>>
+  if (added === 0) {
+    out = nodes.slice()
+    out.splice(start, removed)
+  } else {
+    out = new Array(items.length)
+    for (let index = 0; index < start; index++) out[index] = nodes[index]!
+    for (let index = start; index < start + added; index++) {
+      out[index] = build(items[index])
+    }
+    for (let index = start + added; index < items.length; index++) {
+      out[index] = nodes[index - added]!
+    }
+  }
+  hints.set(out, {
+    base: nodes,
+    changed: undefined,
+    start,
+    removed,
+    added,
+    traded: undefined
+  })
+  return out
+}
+
+/** Whether `children` can take `input` as its nodes. @internal */
+export const isList = (
+  input: unknown
+): input is ReadonlyArray<Node<any, any>> =>
+  Array.isArray(input) && lists.has(input)
+
 /** @internal */
 export interface LazyEntry {
   fn: Function
@@ -2639,6 +2899,54 @@ export interface LazyEntry {
  */
 export interface LazyStore {
   lazy: unknown
+}
+
+/**
+ * `h.list`'s nodes for `items`, a new array: the node of an item the last
+ * render showed, if it's still selected or not as it was, and a new one for
+ * any other. The two arrays are walked side by side, so items kept in their
+ * order, with some added, removed or changed in place, are matched without
+ * a map.
+ */
+const reuse = (
+  state: ListState,
+  items: ReadonlyArray<unknown>,
+  key: (item: unknown) => unknown,
+  selected: unknown,
+  build: (item: unknown) => Node<any, any>,
+  changed: Array<number> | undefined
+): Array<Node<any, any>> => {
+  const before = state.items
+  const nodes = state.nodes
+  const moved = selected !== state.selected
+  const out: Array<Node<any, any>> = new Array(items.length)
+  let from = 0
+  let byItem: Map<unknown, number> | undefined
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index]
+    let was = -1
+    if (from < before.length && before[from] === item) was = from++
+    else if (from + 1 < before.length && before[from + 1] === item) {
+      was = from + 1
+      from += 2
+    } else if (from < before.length && key(before[from]) === key(item)) {
+      // An item given again changed, in its place: built again.
+      from++
+    } else {
+      if (byItem === undefined) {
+        byItem = new Map()
+        for (let at = 0; at < before.length; at++) byItem.set(before[at], at)
+      }
+      was = byItem.get(item) ?? -1
+    }
+    const node = out[index] = was >= 0 &&
+        (!moved ||
+          (key(item) !== selected && key(item) !== state.selected))
+      ? nodes[was]!
+      : build(item)
+    if (changed !== undefined && node !== nodes[index]) changed.push(index)
+  }
+  return out
 }
 
 const sameArgs = (
@@ -2721,6 +3029,115 @@ class HelperImpl<Msg, Props> implements Helper<Msg, Props> {
     }
     lazies.used++
     return node
+  }
+  list(
+    this: any,
+    items: ReadonlyArray<unknown>,
+    options: {
+      readonly key: (item: any) => unknown
+      readonly selected?: unknown
+    },
+    render: (h: any, item: any, selected: boolean) => Content<Msg, any>
+  ): ReadonlyArray<Node<Msg, any>> {
+    const key = options.key
+    const selected = options.selected
+    // `chosen`: whether the item is the selected one, for a caller that has
+    // its key already.
+    const make = (item: unknown, chosen: boolean) => {
+      const node = toNode(render(this, item, chosen))
+      // A row's text would join its neighbours'.
+      if (node._tag === "Text") {
+        throw new Error("h.list: render an element for each item, not text")
+      }
+      return node
+    }
+    const build = (item: unknown) =>
+      make(item, selected !== undefined && key(item) === selected)
+    const store = this.store
+    const lazies = store === undefined
+      ? undefined
+      : (store.lazy ??= new Lazies()) as Lazies
+    const state = lazies?.lists?.get(render)
+    // A list whose render another list of this render took is built whole.
+    if (lazies === undefined || state?.round === lazies.round) {
+      return items.map(build)
+    }
+    // A hint the runtime didn't take is stale now, and would keep the arrays
+    // before it.
+    if (state !== undefined) hints.delete(state.nodes)
+    let nodes: Array<Node<Msg, any>>
+    let at: Map<unknown, number> | undefined
+    if (state === undefined || state.items.length === 0) {
+      nodes = items.map(build)
+    } else if (items === state.items) {
+      at = state.at
+      if (selected === state.selected) nodes = state.nodes
+      else {
+        nodes = state.nodes.slice()
+        if (at === undefined) {
+          at = new Map()
+          for (let index = 0; index < items.length; index++) {
+            at.set(key(items[index]), index)
+          }
+        }
+        const changed: Array<number> = []
+        if (at.size === items.length) {
+          for (const named of [state.selected, selected]) {
+            const index = named === undefined ? undefined : at.get(named)
+            if (index !== undefined) {
+              nodes[index] = build(items[index])
+              changed.push(index)
+            }
+          }
+        } else {
+          // Keys repeat, and the map holds the last item of each: every item
+          // with either key gains or loses the selection.
+          for (let index = 0; index < items.length; index++) {
+            const named = key(items[index])
+            if (
+              named !== undefined &&
+              (named === state.selected || named === selected)
+            ) {
+              nodes[index] = build(items[index])
+              changed.push(index)
+            }
+          }
+        }
+        hints.set(nodes, changedHint(state.nodes, changed))
+      }
+    } else {
+      const spliced = selected !== state.selected
+        ? undefined
+        : items.length === state.items.length
+        ? inPlaceOf(state, items, key, selected, make)
+        : spliceOf(state, items, build)
+      if (spliced !== undefined) nodes = spliced
+      else {
+        const changed = items.length === state.nodes.length ? [] : undefined
+        nodes = reuse(state, items, key, selected, build, changed)
+        if (changed !== undefined) {
+          hints.set(nodes, changedHint(state.nodes, changed))
+        }
+      }
+    }
+    if (state === undefined) {
+      ;(lazies.lists ??= new Map()).set(render, {
+        items,
+        selected,
+        nodes,
+        at,
+        round: lazies.round
+      })
+    } else {
+      state.items = items
+      state.selected = selected
+      state.nodes = nodes
+      state.at = at
+      state.round = lazies.round
+    }
+    lazies.listsUsed++
+    lists.add(nodes)
+    return nodes
   }
   keepAlive(this: any, alive: any, content?: any): unknown {
     const s = Object.create(this)
