@@ -1,10 +1,28 @@
 import { Command, Component, MessageLog, Mount, UiSchema } from "@effect/ui"
 import { BrowserHost, Html, HtmlSubscription } from "@effect/ui/html"
 import { HtmlLocator } from "@effect/ui/html/testing"
-import { Effect, Redacted, Schema } from "effect"
+import { Deferred, Effect, Redacted, Schema } from "effect"
 
 const wait = (ms: number) =>
   Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+
+// Waits until the page shows what the next step needs: on a busy machine a
+// timer runs late, and a step taken too early logs another order.
+const until = Effect.fnUntraced(function*(
+  what: string,
+  ready: () => boolean
+) {
+  for (let waited = 0; !ready(); waited += 5) {
+    if (waited >= 2000) {
+      return yield* Effect.die(new Error(`TwoEditors: ${what} never happened`))
+    }
+    yield* wait(5)
+  }
+})
+
+// The end of n1's save while `play` runs. `play` ends it between n2's save
+// starting and Escape, where a 40 ms timer would race the clicks around it.
+let n1Saved: Deferred.Deferred<void> | undefined
 
 export const EditorMessage = UiSchema.TaggedEnum({
   UpdatedDraft: { text: Schema.String },
@@ -34,7 +52,11 @@ class SaveNote extends Command.Service<SaveNote>()(
       yield* wait(15)
       return Effect.fn("Notes.save")(function*({ noteId }) {
         yield* Effect.withSpan(
-          wait(noteId === "n1" ? 40 : 100_000),
+          noteId !== "n1"
+            ? wait(100_000)
+            : n1Saved === undefined
+            ? wait(40)
+            : Deferred.await(n1Saved),
           "PUT /notes/" + noteId
         )
         return EditorMessage.SucceededSaveNote({
@@ -152,14 +174,26 @@ export type Capture = "interrupted" | "open" | "closed" | "switched"
 export const play = Effect.fnUntraced(function*(capture: Capture) {
   const app = document.body.appendChild(document.createElement("div"))
   yield* Effect.addFinalizer(() => Effect.sync(() => app.remove()))
+  const saved = yield* Deferred.make<void>()
+  n1Saved = saved
   yield* BrowserHost.mountEffect(Workspace, {}, app)
-  yield* wait(60)
   const body = (id: string) =>
     HtmlLocator.getByRole(app, "textbox", {
       name: "Body " + id
     }) as HTMLTextAreaElement
   const button = (label: string) =>
     HtmlLocator.getByRole(app, "button", { name: label })
+  const status = (id: string) =>
+    app.querySelector(`[aria-label="Editor ${id}"] p`)?.textContent
+  yield* wait(60)
+  // Both editors' Layers are ready and their mounts have focused the bodies,
+  // n2's last.
+  yield* until(
+    "focus in Body n2",
+    () =>
+      document.activeElement ===
+        app.querySelector(`[aria-label="Body n2"]`)
+  )
 
   HtmlLocator.type(body("n1"), "Ship the inspector")
   yield* wait(20)
@@ -168,7 +202,12 @@ export const play = Effect.fnUntraced(function*(capture: Capture) {
   HtmlLocator.type(body("n2"), "Follow the command")
   yield* wait(20)
   HtmlLocator.click(button("Save n2"))
-  yield* wait(120)
+  yield* wait(10)
+  yield* until("n2 saving", () => status("n2") === "Saving")
+  if (n1Saved === saved) n1Saved = undefined
+  yield* Deferred.succeed(saved, undefined)
+  yield* until("n1 saved", () => status("n1") === "Saved")
+  yield* wait(110)
   if (capture === "interrupted") {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
     yield* wait(60)
