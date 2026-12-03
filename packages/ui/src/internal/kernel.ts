@@ -1601,6 +1601,9 @@ const sameAttrs = (
   before: Readonly<Record<string, string>>,
   attrs: Readonly<Record<string, string>>
 ): boolean => {
+  // Shared records are common: `classOnly` and `extended` give one to every
+  // element with the same class.
+  if (before === attrs) return true
   let count = 0
   for (const name in before) {
     if (before[name] !== attrs[name]) return false
@@ -1616,7 +1619,13 @@ const patchAttrs = (
   before: Readonly<Record<string, string>>,
   attrs: Readonly<Record<string, string>>
 ): void => {
-  if (sameAttrs(before, attrs)) return
+  // Records that differ by being empty differ: only two full ones are read.
+  if (
+    before !== View.noFields && attrs !== View.noFields &&
+    sameAttrs(before, attrs)
+  ) {
+    return
+  }
   if (host.normalizeAttrs !== undefined) {
     before = host.normalizeAttrs(node, before)
     attrs = host.normalizeAttrs(node, attrs)
