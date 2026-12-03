@@ -985,7 +985,7 @@ const forwardTo = <Msg, R>(
   }
   return builder.elementKey === undefined
     ? out
-    : { ...out, elementKey: builder.elementKey }
+    : { ...asElement(out), elementKey: builder.elementKey }
 }
 
 /**
@@ -3048,7 +3048,12 @@ class HelperImpl<Msg, Props> implements Helper<Msg, Props> {
     // `chosen`: whether the item is the selected one, for a caller that has
     // its key already.
     const make = (item: unknown, chosen: boolean) => {
-      const node = toNode(render(this, item, chosen))
+      const content = render(this, item, chosen)
+      // A template's element is a node already. Told apart by its field, not
+      // its class, so an app without templates doesn't keep the class.
+      const node = (content as TemplateNode)["~t"] !== undefined
+        ? content as TemplateNode
+        : toNode(content)
       // A row's text would join its neighbours'.
       if (node._tag === "Text") {
         throw new Error("h.list: render an element for each item, not text")
@@ -3310,3 +3315,539 @@ export const slotNodes = <Msg>(
   }
   return out
 }
+
+/**
+ * Turns a view of rows that differ only in a few values into one built once:
+ * `build` writes the element with the given helper as any view does, and
+ * reads the values that change from `slots`. The result is a function from
+ * those values to the element, which costs one small object per call where
+ * a view built with the helper costs one or more per element and chain call.
+ *
+ * **Details**
+ *
+ * `build` runs once, with each slot read as a placeholder. A slot may be the
+ * whole value of an attribute, the whole text of a child, a handler, or the
+ * key of the root: `h.tr.key($.key).class($.selected).children(h.td($.label))`.
+ * A slot used inside a larger value, as in `"Hi " + $.name` or
+ * `class("row", $.state)`, throws, as do components, slots of the
+ * component, properties, mounts, refs and the parts of headless components
+ * in the element: put those in the view around it. Another template may be
+ * used in `build`, with this one's slots or fixed values as its values: it
+ * becomes part of this one.
+ *
+ * A text slot takes a string. An attribute slot takes a string, or
+ * `undefined`, `null` or `false` to leave the attribute out. A handler slot
+ * takes what `on` does. A slot that is an element's only child, as in
+ * `h.tbody.children($.rows)`, also takes an array of nodes, such as a list
+ * `h.list` returns, which the element holds: the layout around a list can be
+ * a template, and a render patches only the list.
+ *
+ * The browser host renders a template made with `Html.template` by copying
+ * the nodes it built for the first one and writing the slots, and patches
+ * one by comparing its slots with the last render's: the code for that
+ * comes with `Html.template`, so an app that makes no template doesn't ship
+ * it. A template made with this function, and anything else that reads the
+ * element, such as the server renderer, hydration or a test host, sees the
+ * same element a view built with the helper would.
+ *
+ * @stability experimental
+ * @category constructors
+ * @since 0.1.0
+ */
+export const template = <Values extends Record<string, unknown>, H>(
+  helper: H,
+  build: (h: H, slots: Values) => Content<any, any>
+): (values: Values) => Element<any, Requirements<Values[keyof Values]>> =>
+  makeTemplate(helper, build, undefined)
+
+/**
+ * `template`, with the operations a host that copies nodes renders it with,
+ * as `Html.template` gives them. Without them, every host builds the
+ * template's element as it builds any other.
+ *
+ * @internal
+ */
+export const makeTemplate = <Values extends Record<string, unknown>, H>(
+  helper: H,
+  build: (h: H, slots: Values) => Content<any, any>,
+  kernel: TemplateKernel | undefined
+): (values: Values) => Element<any, Requirements<Values[keyof Values]>> => {
+  const def = defineTemplate(
+    toNode(build(helper, slotProxy as Values)),
+    kernel
+  )
+  return (values) => new TemplateNode(def, values)
+}
+
+/**
+ * How a host that copies nodes renders a template's elements: `create`
+ * builds one, returning its record, and `patch` patches one record made by
+ * `create` to the template's next element. Kept on the template, so the
+ * kernel only reaches them through a template that has them.
+ *
+ * @internal
+ */
+export interface TemplateKernel {
+  readonly create: (inst: unknown, view: TemplateNode) => unknown
+  readonly patch: (
+    inst: unknown,
+    rec: unknown,
+    prev: TemplateNode,
+    view: TemplateNode
+  ) => void
+}
+
+const slotMark = "\u0000@effect/ui/View/slot\u0000"
+// Ends a slot's placeholder, so that one with text after it, as in
+// `$.name + "!"`, is no slot's name but a slot inside a larger value.
+const slotEnd = "\u0000"
+
+const slotProxy = new Proxy({}, {
+  get: (_, name) =>
+    typeof name === "string" ? slotMark + name + slotEnd : undefined
+})
+
+const slotOf = (value: unknown): string | undefined => {
+  if (
+    typeof value !== "string" || !value.startsWith(slotMark) ||
+    !value.endsWith(slotEnd)
+  ) return undefined
+  const name = value.slice(slotMark.length, -slotEnd.length)
+  return name.includes(slotEnd) ? undefined : name
+}
+
+const noSlot = (value: unknown, where: string): void => {
+  if (typeof value === "string" && value.includes(slotMark)) {
+    throw new Error(
+      `View.template: a slot is ${where} with other text; give it the whole value`
+    )
+  }
+}
+
+/**
+ * A slot of a template: where its value goes, as the index of the point that
+ * holds it, and how it's written.
+ *
+ * @internal
+ */
+export interface TemplateHole {
+  readonly point: number
+  /**
+   * `"content"` for a slot that is its element's only child: it takes text,
+   * written as a `"text"` slot's is, or an array of nodes, which the element
+   * holds instead.
+   */
+  readonly kind: "text" | "attr" | "content"
+  /** The attribute's name. */
+  readonly name: string
+  readonly slot: string
+  /** A content slot's element, as the number of its node. */
+  readonly owner: number
+  /** A content slot's place among the template's content slots. */
+  readonly index: number
+}
+
+/**
+ * What an element of a template that has handlers dispatches through, in
+ * place of a record, the same for every element the template makes: a host
+ * reads a slot's handler off the values of the element it's in, the
+ * nearest one up whose record a host marked as a template's.
+ *
+ * @internal
+ */
+export interface TemplateTarget {
+  readonly v: TemplateTarget
+  /** Each event's handler, or for a slot's the slot's name. */
+  readonly handlers: Readonly<Record<string, unknown>>
+  readonly eventOptions: Readonly<Record<string, EventOptions>>
+  /** The slot of each event whose handler is one. */
+  readonly slots: Readonly<Record<string, string>>
+}
+
+/**
+ * What `template` makes once: the element with placeholders, the paths to the
+ * nodes the slots write, its slots by kind, and the element the host builds
+ * its nodes from. A handler's slot is read off the values when its event
+ * comes, so it has no hole.
+ *
+ * @internal
+ */
+export interface TemplateDef {
+  readonly root: Element<any, any>
+  readonly keySlot: string | undefined
+  /**
+   * How to reach the nodes the slots write, from a copy's root: step `i`
+   * reads node `i + 1`, the first child (`next[i]` 0) or the next sibling (1)
+   * of node `from[i]`. Node 0 is the root. A hole's `point`, and a handled
+   * element's, is the number of its node.
+   */
+  readonly walk: {
+    readonly from: ReadonlyArray<number>
+    readonly next: ReadonlyArray<number>
+  }
+  /** The text slots, the attribute slots and the content slots: what a render writes. */
+  readonly texts: ReadonlyArray<TemplateHole>
+  readonly attrs: ReadonlyArray<TemplateHole>
+  readonly contents: ReadonlyArray<TemplateHole>
+  /** Whether the root has children, which its record makes when patched. */
+  readonly parent: boolean
+  /** How far below the root its deepest element with handlers is. */
+  readonly depth: number
+  /** For each point that is an element with handlers, its static handlers and options. */
+  readonly handled: ReadonlyArray<
+    {
+      /**
+       * The number of the element's node, as a hole's `point`: a host finds
+       * which element an event came from by the node, not by where it is, as
+       * a node something else put in the row would move it.
+       */
+      readonly point: number
+      readonly target: TemplateTarget
+    }
+  >
+  /** The element without its slots: no handlers, slot attributes left out and slot text a space. */
+  readonly blank: Element<any, any>
+  /** The operations a host that copies nodes renders the template with. */
+  readonly kernel: TemplateKernel | undefined
+}
+
+const defineTemplate = (
+  root: Node<any, any>,
+  kernel: TemplateKernel | undefined
+): TemplateDef => {
+  if (root._tag !== "Element") {
+    throw new Error("View.template: build an element")
+  }
+  const points: Array<ReadonlyArray<number>> = []
+  const holes: Array<TemplateHole> = []
+  const handled: Array<TemplateDef["handled"][number]> = []
+  let keySlot: string | undefined
+  let contents = 0
+  let depth = 0
+  const pointOf = (path: ReadonlyArray<number>): number => {
+    const last = points[points.length - 1]
+    if (last !== undefined && last.join() === path.join()) {
+      return points.length - 1
+    }
+    points.push(path)
+    return points.length - 1
+  }
+  const visit = (
+    view: Node<any, any>,
+    path: ReadonlyArray<number>
+  ): Node<any, any> => {
+    // A template built inside this one is its element, with this one's slots
+    // in its own.
+    const node = asElement(view)
+    if (node._tag === "Text") {
+      const slot = slotOf(node.text)
+      if (slot === undefined) {
+        noSlot(node.text, "in a text")
+        return node
+      }
+      holes.push({
+        point: pointOf(path),
+        kind: "text",
+        name: "",
+        slot,
+        owner: -1,
+        index: -1
+      })
+      // A placeholder the copy holds, which every render writes.
+      return text(" ")
+    }
+    if (node._tag !== "Element") {
+      throw new Error(
+        `View.template: a template holds elements and text, not a ${node._tag}`
+      )
+    }
+    if (!isPlain(node) || !isPlainTag(node.tag)) {
+      throw new Error(
+        `View.template: <${node.tag}> holds properties, a mount, a ref or a part, or is a form, a script or a custom element; put it in the view around the template`
+      )
+    }
+    const key = slotOf(node.elementKey)
+    if (key !== undefined) {
+      if (path.length > 0) {
+        throw new Error("View.template: only the root's key can be a slot")
+      }
+      keySlot = key
+    } else noSlot(node.elementKey, "in a key")
+    let attrs: Record<string, string> | undefined
+    for (const name in node.attrs) {
+      const value = node.attrs[name]!
+      const slot = slotOf(value)
+      if (slot === undefined) {
+        noSlot(value, `in the attribute ${name}`)
+        continue
+      }
+      holes.push({
+        point: pointOf(path),
+        kind: "attr",
+        name,
+        slot,
+        owner: -1,
+        index: -1
+      })
+      attrs ??= { ...node.attrs }
+      delete attrs[name]
+    }
+    if (node.handlers !== noFields || node.eventOptions !== noFields) {
+      const handlers: Record<string, unknown> = {}
+      const slots: Record<string, string> = {}
+      for (const name in node.handlers) {
+        const slot = slotOf(node.handlers[name])
+        if (slot === undefined) handlers[name] = node.handlers[name]
+        else {
+          handlers[name] = slot
+          slots[name] = slot
+        }
+      }
+      const target: Mutable<TemplateTarget> = {
+        v: undefined!,
+        handlers,
+        eventOptions: node.eventOptions,
+        slots
+      }
+      target.v = target
+      handled.push({ point: pointOf(path), target })
+      if (path.length > depth) depth = path.length
+    }
+    const content = contentSlotOf(node)
+    let children: ReadonlyArray<Node<any, any>>
+    if (content !== undefined) {
+      const owner = pointOf(path)
+      holes.push({
+        point: pointOf([...path, 0]),
+        kind: "content",
+        name: "",
+        slot: content,
+        owner,
+        index: contents++
+      })
+      children = [text(" ")]
+    } else {
+      children = node.children.map((child, index) =>
+        visit(child, [...path, index])
+      )
+    }
+    return {
+      ...node,
+      elementKey: undefined,
+      attrs: attrs === undefined
+        ? node.attrs
+        : Object.keys(attrs).length === 0
+        ? noFields
+        : attrs,
+      handlers: noFields,
+      eventOptions: noFields,
+      children
+    }
+  }
+  const blank = visit(root, []) as Element<any, any>
+  // Each path picks up from the node of the one before at the depth they
+  // share, so every node on the way is read once.
+  const from: Array<number> = []
+  const next: Array<number> = []
+  const at: Array<number> = []
+  const trail: Array<number> = [0]
+  points.forEach((path, index) => {
+    const before = points[index - 1]
+    let common = 0
+    if (before !== undefined) {
+      const length = Math.min(path.length, before.length)
+      while (common < length && before[common] === path[common]) common++
+    }
+    for (let depth = common; depth < path.length; depth++) {
+      let node: number
+      let child: number
+      if (depth === common && before !== undefined && before.length > depth) {
+        node = trail[depth + 1]!
+        child = before[depth]!
+      } else {
+        from.push(trail[depth]!)
+        next.push(0)
+        node = from.length
+        child = 0
+      }
+      for (; child < path[depth]!; child++) {
+        from.push(node)
+        next.push(1)
+        node = from.length
+      }
+      trail[depth + 1] = node
+    }
+    at.push(trail[path.length]!)
+  })
+  const placed = holes.map((hole) => ({
+    ...hole,
+    point: at[hole.point]!,
+    owner: hole.owner < 0 ? -1 : at[hole.owner]!
+  }))
+  return {
+    root,
+    keySlot,
+    walk: { from, next },
+    texts: placed.filter((hole) => hole.kind === "text"),
+    attrs: placed.filter((hole) => hole.kind === "attr"),
+    contents: placed.filter((hole) => hole.kind === "content"),
+    parent: root.children.length > 0,
+    depth,
+    handled: handled.map((entry) => ({ ...entry, point: at[entry.point]! })),
+    blank,
+    kernel
+  }
+}
+
+/**
+ * The element a template made for one set of values. The kernel renders it
+ * from `~t` and `values`; anything else reads its fields, which are the
+ * template's element with the values in its slots, made when first read.
+ *
+ * @internal
+ */
+export class TemplateNode implements Element<any, never> {
+  // Declared and set in the constructor: a field with a value, or one only
+  // declared, would be defined by a function of its own before the
+  // constructor runs, for every row a list renders.
+  declare readonly _tag: "Element"
+  declare readonly tag: string
+  declare readonly elementKey: string | undefined
+  declare readonly "~t": TemplateDef
+  declare readonly values: Readonly<Record<string, unknown>>
+  declare private made: Element<any, never> | undefined
+  constructor(def: TemplateDef, values: Readonly<Record<string, unknown>>) {
+    this._tag = "Element"
+    this.tag = def.root.tag
+    this.elementKey = def.keySlot === undefined
+      ? def.root.elementKey
+      : values[def.keySlot] as string | undefined
+    this["~t"] = def
+    this.values = values
+    this.made = undefined
+  }
+  get attrs(): Readonly<Record<string, string>> {
+    return this.element().attrs
+  }
+  get props(): Readonly<Record<string, unknown>> {
+    return noFields
+  }
+  get handlers(): Readonly<Record<string, Handler<any, any>>> {
+    return this.element().handlers
+  }
+  get eventOptions(): Readonly<Record<string, EventOptions>> {
+    return this["~t"].root.eventOptions
+  }
+  get refKey(): undefined {
+    return undefined
+  }
+  get mount(): undefined {
+    return undefined
+  }
+  get owned(): ReadonlyArray<Owned> {
+    return noOwned
+  }
+  get children(): ReadonlyArray<Node<any, never>> {
+    return this.element().children
+  }
+  /** The template's element with this node's values in its slots. */
+  element(): Element<any, never> {
+    return this.made ??= fillSlots(this["~t"].root, this.values) as Element<
+      any,
+      never
+    >
+  }
+}
+
+/**
+ * A slot's value as given: `undefined`, `null` and `false` leave it out, so
+ * an attribute slot holding one has no attribute, and a text slot is empty.
+ *
+ * @internal
+ */
+export const slotValue = (value: unknown): unknown =>
+  value === undefined || value === null || value === false ? undefined : value
+
+/**
+ * The text a text or content slot holding `value`, not an array, shows.
+ *
+ * @internal
+ */
+export const slotText = (value: unknown): string =>
+  typeof value === "string" ? value : String(slotValue(value) ?? "")
+
+/**
+ * The nodes a content slot holding an array shows: a list `h.list` gave as
+ * it is, which keeps what it says about how it changed, and any other array
+ * as `children` takes it.
+ *
+ * @internal
+ */
+export const nodesIn = (
+  value: ReadonlyArray<unknown>
+): ReadonlyArray<Node<any, any>> =>
+  isList(value) ? value : children(value as never)
+
+// The slot of a template's element whose only child is a slot: its content.
+const contentSlotOf = (node: Element<any, any>): string | undefined => {
+  const only = node.children.length === 1 ? node.children[0]! : undefined
+  return only?._tag === "Text" ? slotOf(only.text) : undefined
+}
+
+const fillSlots = (
+  view: Node<any, any>,
+  values: Readonly<Record<string, unknown>>
+): Node<any, any> => {
+  // A template built inside this one: its element, whose slots are this
+  // one's, as a spread of the template's node would drop its fields.
+  const node = asElement(view)
+  if (node._tag === "Text") {
+    const slot = slotOf(node.text)
+    return slot === undefined ? node : text(slotText(values[slot]))
+  }
+  if (node._tag !== "Element") return node
+  let attrs: Record<string, string> | undefined
+  for (const name in node.attrs) {
+    const slot = slotOf(node.attrs[name])
+    if (slot === undefined) continue
+    attrs ??= { ...node.attrs }
+    const value = slotValue(values[slot])
+    if (value === undefined) delete attrs[name]
+    else attrs[name] = String(value)
+  }
+  let handlers: Record<string, Handler<any, any>> | undefined
+  for (const name in node.handlers) {
+    const slot = slotOf(node.handlers[name])
+    if (slot === undefined) continue
+    handlers ??= { ...node.handlers }
+    const value = values[slot]
+    if (value === undefined) delete handlers[name]
+    else handlers[name] = value as Handler<any, any>
+  }
+  const key = slotOf(node.elementKey)
+  // A content slot holding an array: its nodes are the children.
+  const content = contentSlotOf(node)
+  const nodes = content === undefined ? undefined : values[content]
+  return {
+    ...node,
+    elementKey: key === undefined
+      ? node.elementKey
+      : values[key] as string | undefined,
+    attrs: attrs ?? node.attrs,
+    handlers: handlers ?? node.handlers,
+    children: Array.isArray(nodes)
+      ? nodesIn(nodes)
+      : node.children.map((child) => fillSlots(child, values))
+  }
+}
+
+/**
+ * `node` as a plain element: a template's made with its values, any other
+ * node as it is. For code that copies a node with a spread.
+ *
+ * @internal
+ */
+export const asElement = <N extends Node<any, any>>(node: N): N =>
+  (node as unknown as TemplateNode)["~t"] !== undefined
+    ? (node as unknown as TemplateNode).element() as unknown as N
+    : node

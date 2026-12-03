@@ -75,6 +75,20 @@ export interface Host<N = any> {
   readonly kindOf?: ((node: N) => string) | undefined
   /** With `clone`: the record `setEvents` gave a node first. */
   readonly recOf?: ((node: N) => Rec | undefined) | undefined
+  /**
+   * With `clone`: the nodes of a copy whose root is `root`, read as `walk`
+   * says, with `root` first. A host that has it renders `View.template`'s
+   * elements from copies.
+   */
+  readonly pointsOf?:
+    | ((root: N, walk: View.TemplateDef["walk"]) => Array<N>)
+    | undefined
+  /**
+   * With `pointsOf`: marks `node` as the root of `record`, an element a
+   * template made. The host dispatches the events of its elements through
+   * the template's targets, finding the values in `record`.
+   */
+  readonly row?: ((node: N, record: Rec) => void) | undefined
   readonly commit?: (() => void) | undefined
   readonly unmounting?:
     | ((container: N, nodes: ReadonlyArray<N>) => void)
@@ -250,6 +264,16 @@ export interface Tree {
   readonly log?: Recorder | undefined
   /** `false` when `log` has no use for renders starting and ending: they aren't logged then. */
   readonly logsRenders?: boolean | undefined
+  /**
+   * The nodes this tree's host built for each template, which its elements
+   * are copied from, and the last template read, as most renders make many
+   * elements of one. Weak, so a template made and dropped while the tree
+   * lives isn't kept, and a template kept for the whole program keeps no
+   * tree.
+   */
+  copies?: WeakMap<View.TemplateDef, unknown> | undefined
+  lastTemplate?: View.TemplateDef | undefined
+  lastCopy?: unknown
   readonly fallback?:
     | ((cause: Cause.Cause<unknown>) => View.Node<any, any>)
     | undefined
@@ -315,6 +339,8 @@ export class Rec {
   declare kids: Array<Rec> | undefined
   declare inst: Instance
   declare plain: boolean
+  /** For an element a template made, the nodes its slots write. */
+  declare points: Array<unknown> | undefined
   constructor(
     v: View.Node<any, any>,
     node: unknown,
@@ -326,6 +352,7 @@ export class Rec {
     this.kids = kids
     this.inst = inst
     this.plain = false
+    this.points = undefined
   }
 }
 
@@ -1431,6 +1458,15 @@ export const createAll = (
   let like: Rec | undefined
   for (let index = from; index < to; index++) {
     const view = views[index]!
+    const kernel = (view as View.TemplateNode)["~t"]?.kernel
+    if (kernel !== undefined && host.pointsOf !== undefined) {
+      const made = kids[index - from] = kernel.create(
+        inst,
+        view as View.TemplateNode
+      ) as Rec
+      host.insert(parent, made.node, before)
+      continue
+    }
     const copy = like === undefined ? undefined : createLike(inst, like, view)
     if (copy !== undefined) {
       place(host, parent, kids[index - from] = copy, before)
@@ -1449,14 +1485,18 @@ export const createAll = (
 // text holding nothing but attributes and handlers, so that a copy is what
 // `create` would build. An element with properties, a mount or a part's
 // layer isn't, and nor is a form, a script or a custom element, whose host
-// node is more than its attributes.
+// node is more than its attributes, or a template's, whose nodes carry its
+// record.
 const copies = (view: View.Node<any, any>): boolean =>
-  view._tag === "Element" && view.children.length > 0 && plainShape(view)
+  view._tag === "Element" && (view as View.TemplateNode)["~t"] === undefined &&
+  view.children.length > 0 && plainShape(view)
 
 const plainShape = (view: View.Node<any, any>): boolean => {
   if (view._tag === "Text") return true
   if (
-    view._tag !== "Element" || !View.isPlain(view) || !View.isPlainTag(view.tag)
+    view._tag !== "Element" ||
+    (view as View.TemplateNode)["~t"] !== undefined ||
+    !View.isPlain(view) || !View.isPlainTag(view.tag)
   ) return false
   const children = view.children
   for (let index = 0; index < children.length; index++) {
@@ -1479,7 +1519,7 @@ const createLike = (
   view: View.Node<any, any>
 ): Rec | undefined => {
   const was = like.v as View.Element<any, any>
-  if (view._tag !== "Element" || was.tag !== view.tag) return undefined
+  if (view._tag !== "Element" || !copiesAs(was, view)) return undefined
   const host = inst.tree.host
   const node = host.clone!(like.node)
   const rec = new Rec(
@@ -1556,13 +1596,14 @@ const untouched = (
 }
 
 // Whether `view` can be built from a copy of `prev`'s nodes, as far as the
-// element itself goes. Its tag is `prev`'s, which `plainShape` accepted.
+// element itself goes. Its tag is `prev`'s, which `plainShape` accepted. A
+// template's can't: its nodes are made from its own.
 const copiesAs = (
   prev: View.Element<any, any>,
   view: View.Element<any, any>
 ): boolean =>
-  prev.tag === view.tag && prev.children.length === view.children.length &&
-  View.isPlain(view)
+  prev.tag === view.tag && (view as View.TemplateNode)["~t"] === undefined &&
+  prev.children.length === view.children.length && View.isPlain(view)
 
 /**
  * The records of the kids of `rec`, an element whose view was `prev`, made
@@ -1645,6 +1686,12 @@ export const create = (inst: Instance, view: View.Node<any, any>): Rec => {
     case "Text":
       return new Rec(view, host.createText(view.text), undefined, inst)
     case "Element": {
+      // A template's element on a host that copies nodes, if the template
+      // has the operations for it; built as any element otherwise.
+      const kernel = (view as View.TemplateNode)["~t"]?.kernel
+      if (kernel !== undefined && host.pointsOf !== undefined) {
+        return kernel.create(inst, view as View.TemplateNode) as Rec
+      }
       if (view.owned?.length) view = owned(inst, view, view.owned)
       const node = host.createElement(view.tag, view.props)
       if (view.attrs !== View.noFields) setAttrs(host, node, view.attrs)
@@ -1715,8 +1762,7 @@ export const pairs = (
   if (old === view) return true
   switch (old._tag) {
     case "Element":
-      return view._tag === "Element" && old.tag === view.tag &&
-        old.elementKey === view.elementKey
+      return view._tag === "Element" && pairsElement(old, view)
     case "Text":
       return view._tag === "Text"
     case "Child":
@@ -1738,6 +1784,14 @@ const patch = (inst: Instance, old: Rec, view: View.Node<any, any>): Rec => {
   if (!pairs(prev, view)) return replace(inst, old, view)
   return patchPaired(inst, old, prev, view)
 }
+
+// `pairs`, for two elements: the same tag, key and template.
+const pairsElement = (
+  old: View.Element<any, any>,
+  view: View.Element<any, any>
+): boolean =>
+  old.tag === view.tag && old.elementKey === view.elementKey &&
+  (old as View.TemplateNode)["~t"] === (view as View.TemplateNode)["~t"]
 
 // `patch`, for a view that `pairs` with the one before, `prev`, and isn't it.
 const patchPaired = (
@@ -1863,9 +1917,16 @@ const controls = (
   return false
 }
 
-// Only element descendants are scanned. Patching a changed element also patches
-// its element ancestors, clearing `plain` so the next restore scans them again.
-const restore = (host: Host, rec: Rec): boolean => {
+/**
+ * Writes the controlled properties of `rec`'s element and of the elements
+ * below it again, as the user may have changed them. Whether there were
+ * any. Only element descendants are scanned. Patching a changed element
+ * also patches its element ancestors, clearing `plain` so the next restore
+ * scans them again.
+ *
+ * @internal
+ */
+export const restore = (host: Host, rec: Rec): boolean => {
   if (rec.plain) return false
   const view = rec.v as View.Element<any, any>
   let found = false
@@ -1955,6 +2016,16 @@ const patchElement = (
   prev: View.Element<any, any>,
   view: View.Element<any, any>
 ): void => {
+  // `points` is set on a record a template's operations made, and `prev`
+  // and `view` pair, so both are of that template.
+  if (rec.points !== undefined) {
+    return (view as View.TemplateNode)["~t"].kernel!.patch(
+      inst,
+      rec,
+      prev as View.TemplateNode,
+      view as View.TemplateNode
+    )
+  }
   const host = inst.tree.host
   // A row built from a copy makes its kids' records now, before anything is
   // written: if its nodes changed under it, it's built again from `prev`,
@@ -1979,9 +2050,14 @@ const patchElement = (
   patchRest(inst, rec, node, prev, view)
 }
 
-// Patches `rec`'s kids, made for `prev.children`, to `views`, in `node`. The
-// kids are made: `patchElement` makes a copied row's first.
-const patchKids = (
+/**
+ * Patches `rec`'s kids, made for `prev.children`, to `views`, in `node`: an
+ * element's children, or the nodes a template's content slot holds. The
+ * kids are made: `patchElement` makes a copied row's first.
+ *
+ * @internal
+ */
+export const patchKids = (
   inst: Instance,
   rec: Rec,
   node: unknown,
@@ -2036,7 +2112,7 @@ const patchKids = (
       old.v = next
     } else if (
       next._tag === "Element" && old.v !== next && old.v._tag === "Element" &&
-      old.v.tag === next.tag && old.v.elementKey === next.elementKey
+      pairsElement(old.v, next)
     ) {
       patchElement(inst, old, old.v, next)
     } else olds[0] = patch(inst, old, next)
@@ -2192,7 +2268,7 @@ const patchList = (
       out[start] = kept ? old : patch(inst, old, view)
     } else if (prev._tag === "Element" && view._tag === "Element") {
       // `pairs` and `patchPaired` for the common case, written out.
-      if (prev.tag !== view.tag || prev.elementKey !== view.elementKey) break
+      if (!pairsElement(prev, view)) break
       patchElement(inst, old, prev, view)
       out[start] = old
     } else if (pairs(prev, view)) {
