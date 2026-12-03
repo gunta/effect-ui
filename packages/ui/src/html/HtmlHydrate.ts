@@ -440,6 +440,9 @@ const between = (
 
   const host: Kernel.Host<Node> = {
     ...base,
+    // Adopting nodes, it creates each one.
+    clone: undefined,
+    pointsOf: undefined,
     createElement(tag, props) {
       const node = take(tag)
       if (node === null) {

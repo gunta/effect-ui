@@ -60,6 +60,35 @@ export interface Host<N = any> {
   readonly createContainer?: (() => N) | undefined
   readonly parentOf: (node: N) => N
   readonly nextOf: (node: N) => N | null
+  /**
+   * A deep copy of a node and its descendants, with their attributes and text,
+   * and `firstOf` its first child. With both, a list of siblings of the same
+   * shape is built by copying the one before. A host that adopts nodes, as
+   * hydration does, leaves them out.
+   */
+  readonly clone?: ((node: N) => N) | undefined
+  readonly firstOf?: ((node: N) => N | null) | undefined
+  /**
+   * With `clone`: what a node is, as a view names it: `"#text"` for text, an
+   * element's tag for an element.
+   */
+  readonly kindOf?: ((node: N) => string) | undefined
+  /** With `clone`: the record `setEvents` gave a node first. */
+  readonly recOf?: ((node: N) => Rec | undefined) | undefined
+  /**
+   * With `clone`: the nodes of a copy whose root is `root`, read as `walk`
+   * says, with `root` first. A host that has it renders `View.template`'s
+   * elements from copies.
+   */
+  readonly pointsOf?:
+    | ((root: N, walk: View.TemplateDef["walk"]) => Array<N>)
+    | undefined
+  /**
+   * With `pointsOf`: marks `node` as the root of `record`, an element a
+   * template made. The host dispatches the events of its elements through
+   * the template's targets, finding the values in `record`.
+   */
+  readonly row?: ((node: N, record: Rec) => void) | undefined
   readonly commit?: (() => void) | undefined
   readonly unmounting?:
     | ((container: N, nodes: ReadonlyArray<N>) => void)
@@ -233,6 +262,18 @@ export interface Tree {
   readonly init: (inst: Instance) => Next
   readonly onEmit?: ((event: unknown) => unknown) | undefined
   readonly log?: Recorder | undefined
+  /** `false` when `log` has no use for renders starting and ending: they aren't logged then. */
+  readonly logsRenders?: boolean | undefined
+  /**
+   * The nodes this tree's host built for each template, which its elements
+   * are copied from, and the last template read, as most renders make many
+   * elements of one. Weak, so a template made and dropped while the tree
+   * lives isn't kept, and a template kept for the whole program keeps no
+   * tree.
+   */
+  copies?: WeakMap<View.TemplateDef, unknown> | undefined
+  lastTemplate?: View.TemplateDef | undefined
+  lastCopy?: unknown
   readonly fallback?:
     | ((cause: Cause.Cause<unknown>) => View.Node<any, any>)
     | undefined
@@ -270,11 +311,26 @@ export interface Tree {
     | ((child: Instance, inst: Instance, view: View.Child<any, any>) => boolean)
     | undefined
   held?: ((at: string) => boolean) | undefined
+  /**
+   * Whether an element of the tree has had a property the host controls,
+   * which a patch that keeps the element's node writes again: see `controls`.
+   */
+  restores?: boolean | undefined
   dirty: Array<Instance>
   scheduled: boolean
   flushing: boolean
   closed: boolean
 }
+
+/**
+ * The `kids` of an element built from a copy, until a patch needs them: the
+ * element and everything in it are elements and text with nothing to
+ * release or restore, so a reader that looks for components, mounts or refs
+ * finds none, as it would in the records. `kidsOf` makes them.
+ *
+ * @internal
+ */
+export const unmade: Array<Rec> = Object.freeze([]) as unknown as Array<Rec>
 
 /** @internal */
 export class Rec {
@@ -283,6 +339,8 @@ export class Rec {
   declare kids: Array<Rec> | undefined
   declare inst: Instance
   declare plain: boolean
+  /** For an element a template made, the nodes its slots write. */
+  declare points: Array<unknown> | undefined
   constructor(
     v: View.Node<any, any>,
     node: unknown,
@@ -294,6 +352,7 @@ export class Rec {
     this.kids = kids
     this.inst = inst
     this.plain = false
+    this.points = undefined
   }
 }
 
@@ -853,8 +912,9 @@ const byPathLength = (a: Instance, b: Instance): number =>
   b.path.length - a.path.length
 
 const renderDirty = (inst: Instance): void => {
-  const log = inst.tree.log
-  inst.tree.drew = true
+  const tree = inst.tree
+  const log = tree.logsRenders === false ? undefined : tree.log
+  tree.drew = true
   if (log !== undefined) log(inst, rendering)
   render(inst)
   if (log !== undefined) log(inst, rendered)
@@ -1143,6 +1203,11 @@ export const place = (
 }
 
 const remove = (inst: Instance, parent: unknown, rec: Rec): void => {
+  if (rec.node !== undefined) {
+    release(inst, rec)
+    inst.tree.host.remove(parent, rec.node)
+    return
+  }
   const nodes = nodesOf(rec, [])
   release(inst, rec)
   for (const node of nodes) inst.tree.host.remove(parent, node)
@@ -1373,6 +1438,247 @@ const setProps = (
   for (const name in props) host.setProp(node, name, props[name])
 }
 
+/**
+ * Creates `views` and places them in `parent`, each after the one before. A
+ * view of the same shape as the one before it is built from a copy of that
+ * one's host nodes.
+ *
+ * @internal
+ */
+export const createAll = (
+  inst: Instance,
+  parent: unknown,
+  views: ReadonlyArray<View.Node<any, any>>,
+  from = 0,
+  to = views.length,
+  before: unknown = null
+): Array<Rec> => {
+  const host = inst.tree.host
+  const kids: Array<Rec> = new Array(to - from)
+  let like: Rec | undefined
+  for (let index = from; index < to; index++) {
+    const view = views[index]!
+    const kernel = (view as View.TemplateNode)["~t"]?.kernel
+    if (kernel !== undefined && host.pointsOf !== undefined) {
+      const made = kids[index - from] = kernel.create(
+        inst,
+        view as View.TemplateNode
+      ) as Rec
+      host.insert(parent, made.node, before)
+      continue
+    }
+    const copy = like === undefined ? undefined : createLike(inst, like, view)
+    if (copy !== undefined) {
+      place(host, parent, kids[index - from] = copy, before)
+    } else {
+      const made = kids[index - from] = create(inst, view)
+      if (made.node !== undefined) host.insert(parent, made.node, before)
+      else place(host, parent, made, before)
+      like = host.clone !== undefined && copies(made.v) ? made : undefined
+    }
+  }
+  return kids
+}
+
+// Whether a created element's host nodes can be copied for its siblings, so
+// long as nothing has touched them since: one with children, all elements and
+// text holding nothing but attributes and handlers, so that a copy is what
+// `create` would build. An element with properties, a mount or a part's
+// layer isn't, and nor is a form, a script or a custom element, whose host
+// node is more than its attributes, or a template's, whose nodes carry its
+// record.
+const copies = (view: View.Node<any, any>): boolean =>
+  view._tag === "Element" && (view as View.TemplateNode)["~t"] === undefined &&
+  view.children.length > 0 && plainShape(view)
+
+const plainShape = (view: View.Node<any, any>): boolean => {
+  if (view._tag === "Text") return true
+  if (
+    view._tag !== "Element" ||
+    (view as View.TemplateNode)["~t"] !== undefined ||
+    !View.isPlain(view) || !View.isPlainTag(view.tag)
+  ) return false
+  const children = view.children
+  for (let index = 0; index < children.length; index++) {
+    if (!plainShape(children[index]!)) return false
+  }
+  return true
+}
+
+// Builds `view` from a copy of the host nodes of `like`, an element `copies`
+// accepted, writing only the attributes and text that differ. `undefined`
+// when `view` doesn't have the shape of `like`: the same tags and text in
+// the same places, holding nothing else. The copy is then dropped.
+//
+// Only the root and the elements with handlers get records: the others are
+// made when a patch first needs them, see `kidsOf`. A list of rows built
+// this way keeps a few objects per row, not one per node.
+const createLike = (
+  inst: Instance,
+  like: Rec,
+  view: View.Node<any, any>
+): Rec | undefined => {
+  const was = like.v as View.Element<any, any>
+  if (view._tag !== "Element" || !copiesAs(was, view)) return undefined
+  const host = inst.tree.host
+  const node = host.clone!(like.node)
+  const rec = new Rec(
+    view,
+    node,
+    view.children.length > 0 ? unmade : undefined,
+    inst
+  )
+  return fill(inst, host, was, view, node, rec) ? rec : undefined
+}
+
+// Whether `view` has the shape of `was`, writing what differs into `node`,
+// a copy of the nodes of `was`. `rec` is the record of `node`, if it has one.
+const fill = (
+  inst: Instance,
+  host: Host,
+  was: View.Node<any, any>,
+  view: View.Node<any, any>,
+  node: unknown,
+  rec: Rec | undefined
+): boolean => {
+  if (was._tag === "Text") {
+    if (view._tag !== "Text") return false
+    if (was.text !== view.text) host.setText(node, view.text)
+    return true
+  }
+  const prev = was as View.Element<any, any>
+  if (view._tag !== "Element" || !copiesAs(prev, view)) return false
+  if (prev.attrs !== view.attrs) patchAttrs(host, node, prev.attrs, view.attrs)
+  const views = view.children
+  if (views.length > 0) {
+    if (dev && views.length > 1) checkKeys(inst.path, views)
+    const befores = prev.children
+    // The host node of `views[at]`, read only when a kid needs its own: a
+    // node read from the host can cost an object, as a DOM node does.
+    let child: unknown = undefined
+    let at = -1
+    for (let index = 0; index < views.length; index++) {
+      const before = befores[index]!
+      const kid = views[index]!
+      if (untouched(before, kid)) continue
+      if (at < 0) {
+        child = host.firstOf!(node)
+        at = 0
+      }
+      for (; at < index; at++) child = host.nextOf(child)
+      if (!fill(inst, host, before, kid, child, undefined)) return false
+    }
+  }
+  if (view.handlers !== View.noFields || view.eventOptions !== View.noFields) {
+    host.setEvents(
+      node,
+      rec ?? new Rec(view, node, views.length > 0 ? unmade : undefined, inst),
+      true
+    )
+  }
+  return true
+}
+
+// Whether a copy of `was`'s node is already `view`'s, so `fill` has nothing
+// to write to it: the same text, or the same element without children or
+// handlers. Not every view that is `was` itself: a copy of a node doesn't
+// carry its record, so an element with handlers, at any depth, needs `fill`
+// to give the copy one.
+const untouched = (
+  was: View.Node<any, any>,
+  view: View.Node<any, any>
+): boolean => {
+  if (was._tag === "Text") return view._tag === "Text" && was.text === view.text
+  return view._tag === "Element" && view.children.length === 0 &&
+    view.handlers === View.noFields && view.eventOptions === View.noFields &&
+    copiesAs(was as View.Element<any, any>, view) &&
+    sameAttrs((was as View.Element<any, any>).attrs, view.attrs)
+}
+
+// Whether `view` can be built from a copy of `prev`'s nodes, as far as the
+// element itself goes. Its tag is `prev`'s, which `plainShape` accepted. A
+// template's can't: its nodes are made from its own.
+const copiesAs = (
+  prev: View.Element<any, any>,
+  view: View.Element<any, any>
+): boolean =>
+  prev.tag === view.tag && (view as View.TemplateNode)["~t"] === undefined &&
+  prev.children.length === view.children.length && View.isPlain(view)
+
+/**
+ * The records of the kids of `rec`, an element whose view was `prev`, made
+ * if `createLike` left them `unmade`: read off the host nodes, keeping the
+ * records the elements with handlers already have. If the nodes no longer
+ * match `prev`, because something other than the runtime changed them, the
+ * element is built again.
+ *
+ * @internal
+ */
+export const kidsOf = (
+  rec: Rec,
+  prev: View.Element<any, any>
+): Array<Rec> | undefined => {
+  const kids = rec.kids
+  if (kids !== unmade) return kids
+  const host = rec.inst.tree.host
+  const views = prev.children
+  const made: Array<Rec> = new Array(views.length)
+  let child = host.firstOf!(rec.node)
+  for (let index = 0; index < views.length; index++) {
+    const view = views[index]!
+    // A node that isn't what the view made: something replaced it, and its
+    // record would patch the wrong element.
+    if (
+      child === null ||
+      host.kindOf!(child) !==
+        (view._tag === "Text" ? "#text" : (view as View.Element<any, any>).tag)
+    ) return rebuild(rec, prev)
+    if (view._tag === "Text") {
+      made[index] = new Rec(view, child, undefined, rec.inst)
+    } else {
+      let kid = host.recOf?.(child)
+      if (kid === undefined || kid.v !== view) {
+        kid = new Rec(
+          view,
+          child,
+          (view as View.Element<any, any>).children.length > 0
+            ? unmade
+            : undefined,
+          rec.inst
+        )
+        if (
+          (view as View.Element<any, any>).handlers !== View.noFields ||
+          (view as View.Element<any, any>).eventOptions !== View.noFields
+        ) host.setEvents(child, kid, true)
+      }
+      made[index] = kid
+    }
+    child = host.nextOf(child)
+  }
+  if (child !== null) return rebuild(rec, prev)
+  return rec.kids = made
+}
+
+// Builds `rec`'s element again from `prev`, its view, in place of nodes that
+// changed under it.
+const rebuild = (
+  rec: Rec,
+  prev: View.Element<any, any>
+): Array<Rec> | undefined => {
+  const host = rec.inst.tree.host
+  const fresh = create(rec.inst, prev)
+  const parent = host.parentOf(rec.node)
+  if (parent !== null && parent !== undefined) {
+    host.insert(parent, fresh.node, rec.node)
+    host.remove(parent, rec.node)
+  }
+  rec.node = fresh.node
+  if (prev.handlers !== View.noFields || prev.eventOptions !== View.noFields) {
+    host.setEvents(fresh.node, rec, true)
+  }
+  return rec.kids = fresh.kids
+}
+
 /** @internal */
 export const create = (inst: Instance, view: View.Node<any, any>): Rec => {
   const host = inst.tree.host
@@ -1380,19 +1686,25 @@ export const create = (inst: Instance, view: View.Node<any, any>): Rec => {
     case "Text":
       return new Rec(view, host.createText(view.text), undefined, inst)
     case "Element": {
+      // A template's element on a host that copies nodes, if the template
+      // has the operations for it; built as any element otherwise.
+      const kernel = (view as View.TemplateNode)["~t"]?.kernel
+      if (kernel !== undefined && host.pointsOf !== undefined) {
+        return kernel.create(inst, view as View.TemplateNode) as Rec
+      }
       if (view.owned?.length) view = owned(inst, view, view.owned)
       const node = host.createElement(view.tag, view.props)
       if (view.attrs !== View.noFields) setAttrs(host, node, view.attrs)
       const views = view.children
       let kids: Array<Rec> | undefined
       if (dev && views.length > 1) checkKeys(inst.path, views)
-      if (views.length > 0) {
-        kids = new Array(views.length)
-        for (let index = 0; index < views.length; index++) {
-          place(host, node, kids[index] = create(inst, views[index]!), null)
+      if (views.length > 0) kids = createAll(inst, node, views)
+      if (view.props !== View.noFields) {
+        if (inst.tree.restores !== true && controls(host, view.props)) {
+          inst.tree.restores = true
         }
+        setProps(host, node, view.props)
       }
-      if (view.props !== View.noFields) setProps(host, node, view.props)
       host.made?.(node, inst)
       const rec = new Rec(view, node, kids, inst)
       if (
@@ -1450,8 +1762,7 @@ export const pairs = (
   if (old === view) return true
   switch (old._tag) {
     case "Element":
-      return view._tag === "Element" && old.tag === view.tag &&
-        old.elementKey === view.elementKey
+      return view._tag === "Element" && pairsElement(old, view)
     case "Text":
       return view._tag === "Text"
     case "Child":
@@ -1465,12 +1776,30 @@ export const pairs = (
 const patch = (inst: Instance, old: Rec, view: View.Node<any, any>): Rec => {
   const prev = old.v
   if (prev === view) {
-    if (inst.tree.host.controlled !== undefined && view._tag === "Element") {
+    if (inst.tree.restores === true && view._tag === "Element") {
       restore(inst.tree.host, old)
     }
     return old
   }
   if (!pairs(prev, view)) return replace(inst, old, view)
+  return patchPaired(inst, old, prev, view)
+}
+
+// `pairs`, for two elements: the same tag, key and template.
+const pairsElement = (
+  old: View.Element<any, any>,
+  view: View.Element<any, any>
+): boolean =>
+  old.tag === view.tag && old.elementKey === view.elementKey &&
+  (old as View.TemplateNode)["~t"] === (view as View.TemplateNode)["~t"]
+
+// `patch`, for a view that `pairs` with the one before, `prev`, and isn't it.
+const patchPaired = (
+  inst: Instance,
+  old: Rec,
+  prev: View.Node<any, any>,
+  view: View.Node<any, any>
+): Rec => {
   switch (view._tag) {
     case "Text":
       if ((prev as View.Text).text !== view.text) {
@@ -1573,9 +1902,31 @@ export const replace = (
 
 const refreshed = {}
 
-// Only element descendants are scanned. Patching a changed element also patches
-// its element ancestors, clearing `plain` so the next restore scans them again.
-const restore = (host: Host, rec: Rec): boolean => {
+// Whether `props` holds a property `host` controls, such as the DOM's
+// `value`, which the user changes without a patch, so a patch writes it
+// again even when it hasn't changed.
+const controls = (
+  host: Host,
+  props: Readonly<Record<string, unknown>>
+): boolean => {
+  const controlled = host.controlled
+  if (controlled === undefined) return false
+  for (const name in props) {
+    if (controlled.has(name)) return true
+  }
+  return false
+}
+
+/**
+ * Writes the controlled properties of `rec`'s element and of the elements
+ * below it again, as the user may have changed them. Whether there were
+ * any. Only element descendants are scanned. Patching a changed element
+ * also patches its element ancestors, clearing `plain` so the next restore
+ * scans them again.
+ *
+ * @internal
+ */
+export const restore = (host: Host, rec: Rec): boolean => {
   if (rec.plain) return false
   const view = rec.v as View.Element<any, any>
   let found = false
@@ -1601,6 +1952,9 @@ const sameAttrs = (
   before: Readonly<Record<string, string>>,
   attrs: Readonly<Record<string, string>>
 ): boolean => {
+  // Shared records are common: `classOnly` and `extended` give one to every
+  // element with the same class.
+  if (before === attrs) return true
   let count = 0
   for (const name in before) {
     if (before[name] !== attrs[name]) return false
@@ -1616,7 +1970,13 @@ const patchAttrs = (
   before: Readonly<Record<string, string>>,
   attrs: Readonly<Record<string, string>>
 ): void => {
-  if (sameAttrs(before, attrs)) return
+  // Records that differ by being empty differ: only two full ones are read.
+  if (
+    before !== View.noFields && attrs !== View.noFields &&
+    sameAttrs(before, attrs)
+  ) {
+    return
+  }
   if (host.normalizeAttrs !== undefined) {
     before = host.normalizeAttrs(node, before)
     attrs = host.normalizeAttrs(node, attrs)
@@ -1656,7 +2016,21 @@ const patchElement = (
   prev: View.Element<any, any>,
   view: View.Element<any, any>
 ): void => {
+  // `points` is set on a record a template's operations made, and `prev`
+  // and `view` pair, so both are of that template.
+  if (rec.points !== undefined) {
+    return (view as View.TemplateNode)["~t"].kernel!.patch(
+      inst,
+      rec,
+      prev as View.TemplateNode,
+      view as View.TemplateNode
+    )
+  }
   const host = inst.tree.host
+  // A row built from a copy makes its kids' records now, before anything is
+  // written: if its nodes changed under it, it's built again from `prev`,
+  // and this patch then goes to the new node.
+  if (rec.kids === unmade) kidsOf(rec, prev)
   const node = rec.node
   const layers = view.owned?.length ? view.owned : prev.owned
   if (layers?.length) view = owned(inst, view, layers)
@@ -1672,20 +2046,58 @@ const patchElement = (
       prev.handlers === View.noFields && prev.eventOptions === View.noFields
     )
   }
-  const views = view.children
+  patchKids(inst, rec, node, prev, view.children)
+  patchRest(inst, rec, node, prev, view)
+}
+
+/**
+ * Patches `rec`'s kids, made for `prev.children`, to `views`, in `node`: an
+ * element's children, or the nodes a template's content slot holds. The
+ * kids are made: `patchElement` makes a copied row's first.
+ *
+ * @internal
+ */
+export const patchKids = (
+  inst: Instance,
+  rec: Rec,
+  node: unknown,
+  prev: View.Element<any, any>,
+  views: ReadonlyArray<View.Node<any, any>>
+): void => {
+  const host = inst.tree.host
+  const before = prev.children
+  // The same children, such as a list `h.list` gave again, are the same
+  // nodes: nothing in them to patch, unless properties are set again.
+  if (
+    views === before && views.length > 0 &&
+    inst.tree.restores !== true
+  ) return
   const olds = rec.kids
   if (dev && views.length > 1) checkKeys(inst.path, views)
-  if (olds === undefined) {
-    if (views.length > 0) {
-      const kids: Array<Rec> = new Array(views.length)
-      for (let index = 0; index < views.length; index++) {
-        place(host, node, kids[index] = create(inst, views[index]!), null)
-      }
-      rec.kids = kids
+  // Children `h.list` gave, which say how they changed: only those nodes.
+  const hint = olds === undefined ? undefined : View.takeListHint(views)
+  if (
+    hint !== undefined && views.length > 0 && hint.base === before &&
+    olds!.length === hint.base.length &&
+    inst.tree.restores !== true
+  ) {
+    if (hint.changed === undefined) {
+      if (hint.traded !== undefined) {
+        patchTraded(inst, node, olds!, views, hint.start, hint.traded)
+      } else rec.kids = patchSplice(inst, node, olds!, views, hint)
+      return
     }
+    if (patchChanged(inst, olds!, views, hint.changed)) return
+  }
+  if (olds === undefined) {
+    if (views.length > 0) rec.kids = createAll(inst, node, views)
   } else if (views.length === 0) {
-    for (let index = 0; index < olds.length; index++) {
-      release(inst, olds[index]!)
+    // `release` has nothing to do in an instance with nothing live in it,
+    // such as a plain list's: not called for each of its rows then.
+    if (inst.live > 0) {
+      for (let index = 0; index < olds.length; index++) {
+        release(inst, olds[index]!)
+      }
     }
     if (host.clear !== undefined) host.clear(node)
     else {for (let index = 0; index < olds.length; index++) {
@@ -1699,16 +2111,110 @@ const patchElement = (
       if (old.v.text !== next.text) host.setText(old.node, next.text)
       old.v = next
     } else if (
-      next._tag === "Element" && old.v !== next && pairs(old.v, next)
+      next._tag === "Element" && old.v !== next && old.v._tag === "Element" &&
+      pairsElement(old.v, next)
     ) {
-      patchElement(inst, old, old.v as View.Element<any, any>, next)
+      patchElement(inst, old, old.v, next)
     } else olds[0] = patch(inst, old, next)
   } else rec.kids = patchList(inst, node, olds, views, null, true)
+}
+
+// Patches only the kids at `changed`, the indexes where a list `h.list` gave
+// differs from the one before: each in its place, so only if each still
+// pairs with the one there. Whether it did.
+const patchChanged = (
+  inst: Instance,
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  changed: ReadonlyArray<number>
+): boolean => {
+  // A kid that doesn't pair stops it: the ones before it are patched, and
+  // `patchList`, which takes over, keeps them as they are.
+  for (let index = 0; index < changed.length; index++) {
+    const at = changed[index]!
+    const old = olds[at]!
+    const prev = old.v
+    const view = views[at]!
+    if (prev === view) continue
+    if (!pairs(prev, view)) return false
+    olds[at] = patchPaired(inst, old, prev, view)
+  }
+  return true
+}
+
+// Patches the kids of an element whose children were a list `h.list` gave
+// with the nodes at `start` and `end` traded, the rest as they were: those
+// two records trade places in `olds`, which the element keeps, and their
+// nodes move, only one of them if they're neighbours, as `patchSwap` does.
+const patchTraded = (
+  inst: Instance,
+  parent: unknown,
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  start: number,
+  end: number
+): void => {
+  // `patch` keeps a node given again as it was: a tree that restores
+  // properties doesn't take this path.
+  const last = olds[start]!
+  olds[start] = patch(inst, olds[end]!, views[start]!)
+  olds[end] = patch(inst, last, views[end]!)
+  moveTraded(inst.tree.host, parent, olds, start, end, null)
+}
+
+// Patches the kids of an element whose children were a list `h.list` gave
+// with nodes inserted or removed in one place, as `splice` says: only those
+// are created or removed, and the rest keep their records and nodes.
+const patchSplice = (
+  inst: Instance,
+  parent: unknown,
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  splice: View.ListHint
+): Array<Rec> => {
+  const { added, removed, start } = splice
+  for (let index = start; index < start + removed; index++) {
+    remove(inst, parent, olds[index]!)
+  }
+  if (added === 0) {
+    const out = olds.slice()
+    out.splice(start, removed)
+    return out
+  }
+  const made = createAll(
+    inst,
+    parent,
+    views,
+    start,
+    start + added,
+    start < olds.length ? nodeOf(olds[start]!) : null
+  )
+  const out: Array<Rec> = new Array(views.length)
+  for (let index = 0; index < start; index++) out[index] = olds[index]!
+  for (let index = 0; index < added; index++) out[start + index] = made[index]!
+  for (let index = start + added; index < views.length; index++) {
+    out[index] = olds[index - added]!
+  }
+  return out
+}
+
+// What `patchElement` does after the children: properties and the mount.
+const patchRest = (
+  inst: Instance,
+  rec: Rec,
+  node: unknown,
+  prev: View.Element<any, any>,
+  view: View.Element<any, any>
+): void => {
+  const host = inst.tree.host
   // After the children, so a select's value wins over its options'.
   if (
     prev.props !== view.props ||
     (host.controlled !== undefined && view.props !== View.noFields)
   ) {
+    if (inst.tree.restores !== true && controls(host, view.props)) {
+      inst.tree.restores = true
+    }
     patchProps(host, node, prev.props, view.props)
   }
   const mount = view.mount as unknown as Attachable | undefined
@@ -1751,10 +2257,23 @@ const patchList = (
   let oldEnd = olds.length - 1
   let end = views.length - 1
   let out: Array<Rec> = oldEnd === end ? olds : new Array(views.length)
-  while (
-    start <= oldEnd && start <= end && pairs(olds[start]!.v, views[start]!)
-  ) {
-    out[start] = patch(inst, olds[start]!, views[start]!)
+  // A node given again as it was, such as `h.lazy`'s, is kept without a
+  // call, unless the tree has properties to write again.
+  const kept = inst.tree.restores !== true
+  while (start <= oldEnd && start <= end) {
+    const old = olds[start]!
+    const view = views[start]!
+    const prev = old.v
+    if (prev === view) {
+      out[start] = kept ? old : patch(inst, old, view)
+    } else if (prev._tag === "Element" && view._tag === "Element") {
+      // `pairs` and `patchPaired` for the common case, written out.
+      if (!pairsElement(prev, view)) break
+      patchElement(inst, old, prev, view)
+      out[start] = old
+    } else if (pairs(prev, view)) {
+      out[start] = patchPaired(inst, old, prev, view)
+    } else break
     start++
   }
   if (out === olds) {
@@ -1762,12 +2281,21 @@ const patchList = (
     out = new Array(views.length)
     for (let index = 0; index < start; index++) out[index] = olds[index]!
   }
-  while (
-    start <= oldEnd && start <= end &&
-    pairs(olds[oldEnd]!.v, views[end]!)
-  ) {
+  // An unkeyed element pairs with the last one even when rows were added or
+  // removed before it, so it keeps its node. The same view is kept without
+  // `pairs`.
+  while (start <= oldEnd && start <= end) {
+    const prev = olds[oldEnd]!.v
+    const view = views[end]!
+    if (prev === view) {
+      // Kept as it is, so set here: the loop after the middle skips it.
+      if (kept) out[end] = olds[oldEnd]!
+    } else if (!pairs(prev, view)) break
     oldEnd--
     end--
+  }
+  if (oldEnd === end && start < end && swaps(olds, views, start, end)) {
+    return patchSwap(inst, parent, olds, views, out, start, end, after)
   }
   const count = end - start + 1
   const sources = count > 0 && start <= oldEnd
@@ -1810,26 +2338,40 @@ const patchList = (
       else last = to
     } else (gone ??= []).push(old)
   }
+  let like: Rec | undefined
   for (let index = start; index <= end; index++) {
     const source = sources === undefined ? 0 : sources[index - start]!
-    out[index] = source === 0
-      ? create(inst, views[index]!)
-      : patch(inst, olds[source - 1]!, views[index]!)
+    if (source !== 0) {
+      out[index] = patch(inst, olds[source - 1]!, views[index]!)
+      continue
+    }
+    const view = views[index]!
+    const copy = like === undefined ? undefined : createLike(inst, like, view)
+    if (copy !== undefined) out[index] = copy
+    else {
+      const made = out[index] = create(inst, view)
+      like = host.clone !== undefined && copies(made.v) ? made : undefined
+    }
   }
   if (gone !== undefined) {
     if (whole && gone.length === olds.length && host.clear !== undefined) {
-      for (let index = 0; index < olds.length; index++) {
-        release(inst, olds[index]!)
+      if (inst.live > 0) {
+        for (let index = 0; index < olds.length; index++) {
+          release(inst, olds[index]!)
+        }
       }
       host.clear(parent)
     } else for (const old of gone) remove(inst, parent, old)
   }
-  for (let index = end + 1; index < views.length; index++) {
-    out[index] = patch(
-      inst,
-      olds[index + olds.length - views.length]!,
-      views[index]!
-    )
+  for (
+    let index = end + 1, shift = olds.length - views.length;
+    index < views.length;
+    index++
+  ) {
+    if (out[index] !== undefined) continue
+    const old = olds[index + shift]!
+    const view = views[index]!
+    out[index] = old.v === view && kept ? old : patch(inst, old, view)
   }
   if (!moved) {
     for (let index = start, from = start; index <= end + 1; index++) {
@@ -1853,6 +2395,71 @@ const patchList = (
     ref = nodeOf(out[index]!)
   }
   return out
+}
+
+// Whether the first and last of `olds[start..end]` trade places, with the
+// ones between them where they were: the keyed list diff's most common move,
+// done without a map of the keys.
+const swaps = (
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  start: number,
+  end: number
+): boolean => {
+  const first = keyOf(views[start]!)
+  const last = keyOf(views[end]!)
+  if (
+    first === undefined || last === undefined ||
+    keyOf(olds[start]!.v) !== last || keyOf(olds[end]!.v) !== first ||
+    !pairs(olds[end]!.v, views[start]!) || !pairs(olds[start]!.v, views[end]!)
+  ) return false
+  for (let index = start + 1; index < end; index++) {
+    const prev = olds[index]!.v
+    const view = views[index]!
+    if (prev !== view && !pairs(prev, view)) return false
+  }
+  return true
+}
+
+const patchSwap = (
+  inst: Instance,
+  parent: unknown,
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  out: Array<Rec>,
+  start: number,
+  end: number,
+  after: unknown
+): Array<Rec> => {
+  const host = inst.tree.host
+  const kept = inst.tree.restores !== true
+  out[start] = patch(inst, olds[end]!, views[start]!)
+  for (let index = start + 1; index < views.length; index++) {
+    const old = olds[index === end ? start : index]!
+    const view = views[index]!
+    out[index] = old.v === view && kept ? old : patch(inst, old, view)
+  }
+  moveTraded(host, parent, out, start, end, after)
+  return out
+}
+
+// Moves the nodes of `recs[start]` and `recs[end]`, two kids that traded
+// places, to where they now belong. `after` is the node after the last kid.
+// A move takes a node out of the document, so none moves that needn't: of
+// two neighbours, only one.
+const moveTraded = (
+  host: Host,
+  parent: unknown,
+  recs: Array<Rec>,
+  start: number,
+  end: number,
+  after: unknown
+): void => {
+  place(host, parent, recs[start]!, nodeOf(recs[end]!))
+  if (end > start + 1) {
+    const next = end + 1 < recs.length ? nodeOf(recs[end + 1]!) : after
+    place(host, parent, recs[end]!, next)
+  }
 }
 
 const increasing = (sources: Int32Array): Array<number> => {
@@ -1893,6 +2500,7 @@ export interface Options {
   readonly path?: string | undefined
   readonly context?: Context.Context<any> | undefined
   readonly log?: Recorder | undefined
+  readonly logsRenders?: Tree["logsRenders"]
   readonly fallback?: Tree["fallback"]
   readonly init?: Tree["init"] | undefined
   readonly onEmit?: Tree["onEmit"]

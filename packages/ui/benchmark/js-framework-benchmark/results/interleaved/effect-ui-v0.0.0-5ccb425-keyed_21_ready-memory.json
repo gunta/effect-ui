@@ -1,0 +1,16 @@
+{
+  "framework": "effect-ui-v0.0.0-5ccb425-keyed",
+  "keyed": true,
+  "benchmark": "21_ready-memory",
+  "type": "memory",
+  "values": {
+    "DEFAULT": {
+      "min": 1.2910642623901367,
+      "max": 1.2910642623901367,
+      "median": 1.2910642623901367,
+      "mean": 1.2910642623901367,
+      "stddev": null,
+      "values": [1.2910642623901367]
+    }
+  }
+}
