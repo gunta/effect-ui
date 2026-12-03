@@ -285,6 +285,11 @@ export interface Tree {
     | ((child: Instance, inst: Instance, view: View.Child<any, any>) => boolean)
     | undefined
   held?: ((at: string) => boolean) | undefined
+  /**
+   * Whether an element of the tree has had a property the host controls,
+   * which a patch that keeps the element's node writes again: see `controls`.
+   */
+  restores?: boolean | undefined
   dirty: Array<Instance>
   scheduled: boolean
   flushing: boolean
@@ -1632,7 +1637,12 @@ export const create = (inst: Instance, view: View.Node<any, any>): Rec => {
       let kids: Array<Rec> | undefined
       if (dev && views.length > 1) checkKeys(inst.path, views)
       if (views.length > 0) kids = createAll(inst, node, views)
-      if (view.props !== View.noFields) setProps(host, node, view.props)
+      if (view.props !== View.noFields) {
+        if (inst.tree.restores !== true && controls(host, view.props)) {
+          inst.tree.restores = true
+        }
+        setProps(host, node, view.props)
+      }
       host.made?.(node, inst)
       const rec = new Rec(view, node, kids, inst)
       if (
@@ -1705,12 +1715,22 @@ export const pairs = (
 const patch = (inst: Instance, old: Rec, view: View.Node<any, any>): Rec => {
   const prev = old.v
   if (prev === view) {
-    if (inst.tree.host.controlled !== undefined && view._tag === "Element") {
+    if (inst.tree.restores === true && view._tag === "Element") {
       restore(inst.tree.host, old)
     }
     return old
   }
   if (!pairs(prev, view)) return replace(inst, old, view)
+  return patchPaired(inst, old, prev, view)
+}
+
+// `patch`, for a view that `pairs` with the one before, `prev`, and isn't it.
+const patchPaired = (
+  inst: Instance,
+  old: Rec,
+  prev: View.Node<any, any>,
+  view: View.Node<any, any>
+): Rec => {
   switch (view._tag) {
     case "Text":
       if ((prev as View.Text).text !== view.text) {
@@ -1812,6 +1832,21 @@ export const replace = (
 }
 
 const refreshed = {}
+
+// Whether `props` holds a property `host` controls, such as the DOM's
+// `value`, which the user changes without a patch, so a patch writes it
+// again even when it hasn't changed.
+const controls = (
+  host: Host,
+  props: Readonly<Record<string, unknown>>
+): boolean => {
+  const controlled = host.controlled
+  if (controlled === undefined) return false
+  for (const name in props) {
+    if (controlled.has(name)) return true
+  }
+  return false
+}
 
 // Only element descendants are scanned. Patching a changed element also patches
 // its element ancestors, clearing `plain` so the next restore scans them again.
@@ -1957,6 +1992,9 @@ const patchElement = (
     prev.props !== view.props ||
     (host.controlled !== undefined && view.props !== View.noFields)
   ) {
+    if (inst.tree.restores !== true && controls(host, view.props)) {
+      inst.tree.restores = true
+    }
     patchProps(host, node, prev.props, view.props)
   }
   const mount = view.mount as unknown as Attachable | undefined
@@ -1999,10 +2037,23 @@ const patchList = (
   let oldEnd = olds.length - 1
   let end = views.length - 1
   let out: Array<Rec> = oldEnd === end ? olds : new Array(views.length)
-  while (
-    start <= oldEnd && start <= end && pairs(olds[start]!.v, views[start]!)
-  ) {
-    out[start] = patch(inst, olds[start]!, views[start]!)
+  // A node given again as it was, such as `h.lazy`'s, is kept without a
+  // call, unless the tree has properties to write again.
+  const kept = inst.tree.restores !== true
+  while (start <= oldEnd && start <= end) {
+    const old = olds[start]!
+    const view = views[start]!
+    const prev = old.v
+    if (prev === view) {
+      out[start] = kept ? old : patch(inst, old, view)
+    } else if (prev._tag === "Element" && view._tag === "Element") {
+      // `pairs` and `patchPaired` for the common case, written out.
+      if (prev.tag !== view.tag || prev.elementKey !== view.elementKey) break
+      patchElement(inst, old, prev, view)
+      out[start] = old
+    } else if (pairs(prev, view)) {
+      out[start] = patchPaired(inst, old, prev, view)
+    } else break
     start++
   }
   if (out === olds) {
@@ -2010,12 +2061,18 @@ const patchList = (
     out = new Array(views.length)
     for (let index = 0; index < start; index++) out[index] = olds[index]!
   }
-  while (
-    start <= oldEnd && start <= end &&
-    pairs(olds[oldEnd]!.v, views[end]!)
-  ) {
+  // An unkeyed element pairs with the last one even when rows were added or
+  // removed before it, so it keeps its node. The same view is kept without
+  // `pairs`.
+  while (start <= oldEnd && start <= end) {
+    const prev = olds[oldEnd]!.v
+    const view = views[end]!
+    if (prev !== view && !pairs(prev, view)) break
     oldEnd--
     end--
+  }
+  if (oldEnd === end && start < end && swaps(olds, views, start, end)) {
+    return patchSwap(inst, parent, olds, views, out, start, end, after)
   }
   const count = end - start + 1
   const sources = count > 0 && start <= oldEnd
@@ -2081,12 +2138,14 @@ const patchList = (
       host.clear(parent)
     } else for (const old of gone) remove(inst, parent, old)
   }
-  for (let index = end + 1; index < views.length; index++) {
-    out[index] = patch(
-      inst,
-      olds[index + olds.length - views.length]!,
-      views[index]!
-    )
+  for (
+    let index = end + 1, shift = olds.length - views.length;
+    index < views.length;
+    index++
+  ) {
+    const old = olds[index + shift]!
+    const view = views[index]!
+    out[index] = old.v === view && kept ? old : patch(inst, old, view)
   }
   if (!moved) {
     for (let index = start, from = start; index <= end + 1; index++) {
@@ -2110,6 +2169,71 @@ const patchList = (
     ref = nodeOf(out[index]!)
   }
   return out
+}
+
+// Whether the first and last of `olds[start..end]` trade places, with the
+// ones between them where they were: the keyed list diff's most common move,
+// done without a map of the keys.
+const swaps = (
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  start: number,
+  end: number
+): boolean => {
+  const first = keyOf(views[start]!)
+  const last = keyOf(views[end]!)
+  if (
+    first === undefined || last === undefined ||
+    keyOf(olds[start]!.v) !== last || keyOf(olds[end]!.v) !== first ||
+    !pairs(olds[end]!.v, views[start]!) || !pairs(olds[start]!.v, views[end]!)
+  ) return false
+  for (let index = start + 1; index < end; index++) {
+    const prev = olds[index]!.v
+    const view = views[index]!
+    if (prev !== view && !pairs(prev, view)) return false
+  }
+  return true
+}
+
+const patchSwap = (
+  inst: Instance,
+  parent: unknown,
+  olds: Array<Rec>,
+  views: ReadonlyArray<View.Node<any, any>>,
+  out: Array<Rec>,
+  start: number,
+  end: number,
+  after: unknown
+): Array<Rec> => {
+  const host = inst.tree.host
+  const kept = inst.tree.restores !== true
+  out[start] = patch(inst, olds[end]!, views[start]!)
+  for (let index = start + 1; index < views.length; index++) {
+    const old = olds[index === end ? start : index]!
+    const view = views[index]!
+    out[index] = old.v === view && kept ? old : patch(inst, old, view)
+  }
+  moveTraded(host, parent, out, start, end, after)
+  return out
+}
+
+// Moves the nodes of `recs[start]` and `recs[end]`, two kids that traded
+// places, to where they now belong. `after` is the node after the last kid.
+// A move takes a node out of the document, so none moves that needn't: of
+// two neighbours, only one.
+const moveTraded = (
+  host: Host,
+  parent: unknown,
+  recs: Array<Rec>,
+  start: number,
+  end: number,
+  after: unknown
+): void => {
+  place(host, parent, recs[start]!, nodeOf(recs[end]!))
+  if (end > start + 1) {
+    const next = end + 1 < recs.length ? nodeOf(recs[end + 1]!) : after
+    place(host, parent, recs[end]!, next)
+  }
 }
 
 const increasing = (sources: Int32Array): Array<number> => {
