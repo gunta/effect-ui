@@ -300,6 +300,27 @@ export interface Element<out Msg, out R = never> {
 }
 
 /**
+ * Whether a host makes all of `element` from its tag, attributes, handlers
+ * and children: it sets no property, mount, ref or part layer. With
+ * `isPlainTag`, a copy of another such element's node can stand for its own.
+ *
+ * @internal
+ */
+export const isPlain = (element: Element<any, any>): boolean =>
+  element.props === noFields && element.mount === undefined &&
+  element.refKey === undefined &&
+  (element.owned === undefined || element.owned.length === 0)
+
+/**
+ * Whether an element of `tag` is no more than its markup: not a form, a
+ * script or a custom element, whose node does more than a copy of it shows.
+ *
+ * @internal
+ */
+export const isPlainTag = (tag: string): boolean =>
+  tag !== "form" && tag !== "script" && !tag.includes("-")
+
+/**
  * What `onMount` stores: the issued mount, with its name, its args and the
  * map from its result to a message.
  *
