@@ -159,6 +159,11 @@ const plainAttributes = (
   if (attrs === View.noFields) return ""
   let out = ""
   for (const name in attrs) {
+    if (name === "class") {
+      const value = attrs[name]!
+      out += value === "" ? " class" : ` class="${escapeAttribute(value)}"`
+      continue
+    }
     if (elements.attributeName(name, false) !== name) {
       if (
         !elements.svgTagSet.has(tag) ||
