@@ -45,10 +45,23 @@ const closeOf = (open: Node, path: string): Node | null => {
   return null
 }
 
-const matches = (node: Node, tag: string | null): boolean =>
-  tag === null
-    ? node.nodeType === TEXT
-    : (node as Element).localName === tag
+const elementLocalName = (element: Element): string => {
+  const local = element.localName
+  if (typeof local === "string") return local
+  // A `<form>` control named `localName` shadows `Element.prototype.localName`.
+  return Object.getOwnPropertyDescriptor(
+    element.ownerDocument.defaultView?.Element.prototype ?? Element.prototype,
+    "localName"
+  )?.get?.call(element) ?? ""
+}
+
+const matches = (node: Node, tag: string | null): boolean => {
+  if (tag === null) return node.nodeType === TEXT
+  if (node.nodeType !== ELEMENT) return false
+  const local = (node as Element).localName
+  return local === tag ||
+    (typeof local !== "string" && elementLocalName(node as Element) === tag)
+}
 
 const inDefined = (element: Element): boolean => {
   // A parsed document has no window, so nothing in it is defined.
@@ -219,8 +232,6 @@ interface Building {
   /** The attributes the view wants: the first, and the rest, which most elements don't have. */
   name0: string | undefined
   names: Array<string> | undefined
-  /** How many of the wanted attributes the served node had. */
-  present: number
   /** The properties set on the node, as name/value pairs, written once its stale attributes are gone. */
   props: Array<unknown> | undefined
   /** Whether `made` has written the queued properties, so later ones are written directly. */
@@ -255,7 +266,6 @@ const between = (
     form: false,
     name0: undefined,
     names: undefined,
-    present: 0,
     props: undefined,
     written: false,
     last: edges[0],
@@ -454,7 +464,7 @@ const between = (
     createElement(tag, props) {
       const node = take(tag)
       if (node === null) {
-        const element = tag === "form"
+        const element = tag.toLowerCase() === "form"
           ? container.ownerDocument!.createElement(tag)
           : base.createElement(tag, props)
         fresh.add(element)
@@ -468,7 +478,6 @@ const between = (
         form: tag.toLowerCase() === "form",
         name0: undefined,
         names: undefined,
-        present: 0,
         props: undefined,
         written: false,
         last: undefined,
@@ -523,25 +532,21 @@ const between = (
           if (normalized === undefined) return
           if (
             value !== undefined &&
-            url.blockedAttribute(element.localName, normalized, value)
+            url.blockedAttribute(
+              entry.form ? "form" : element.localName,
+              normalized,
+              value
+            )
           ) {
             value = undefined
           }
         }
         const served = element.getAttribute(normalized)
         if (value !== undefined) {
-          let added = false
-          if (entry.name0 === undefined) {
-            entry.name0 = normalized
-            added = true
-          } else if (
-            entry.name0 !== normalized &&
-            (entry.names === undefined || !entry.names.includes(normalized))
-          ) {
+          if (entry.name0 === undefined) entry.name0 = normalized
+          else if (entry.name0 !== normalized) {
             ;(entry.names ??= []).push(normalized)
-            added = true
           }
-          if (added && served !== null) entry.present++
         }
         if (value === undefined ? served === null : served === value) return
         return base.setAttr(node, name, value, served ?? undefined)
@@ -566,18 +571,13 @@ const between = (
       // As on a mount, stale attributes go and properties are written before handlers.
       if (entry !== undefined) {
         entry.written = true
-        const { name0, names, present, props } = entry
+        const { name0, names, props } = entry
         const element = node as Element
-        // Every attribute is one the view wants when they are as many as
-        // the wanted ones it has: only otherwise are its names read. A
-        // form's `attributes` may be a control of that name.
-        if (
-          element.hasAttributes() &&
-          (entry.form ||
-            element.attributes.length !== present)
-        ) {
+        if (element.hasAttributes()) {
           let defined: boolean | undefined
-          for (const name of element.getAttributeNames()) {
+          const attrNames = element.getAttributeNames()
+          for (let index = 0; index < attrNames.length; index++) {
+            const name = attrNames[index]!
             if (name === name0 || names?.includes(name) === true) continue
             // Attributes on or inside a defined custom element stay.
             defined ??= inDefined(element)

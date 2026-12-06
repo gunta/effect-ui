@@ -373,7 +373,7 @@ describe("rows built from a copy", { concurrent: false }, () => {
         model: Schema.Array(Schema.String),
         message: UiSchema.TaggedEnum({ Add: { label: Schema.String } })
       }).make({
-        init: () => ["a", "b", "", "d"],
+        init: () => ["", "a", "b", "d"],
         update: ($, message) => [...$.model, message.label],
         view: (h, labels) =>
           h.ul.children(
@@ -393,7 +393,7 @@ describe("rows built from a copy", { concurrent: false }, () => {
         list.children[index]!.querySelector("button")!.click()
       assert.strictEqual(
         list.innerHTML,
-        row("a", 0) + row("b", 0) + row("", 0) + row("d", 0)
+        row("", 0) + row("a", 0) + row("b", 0) + row("d", 0)
       )
       press(1)
       press(2)
@@ -402,7 +402,7 @@ describe("rows built from a copy", { concurrent: false }, () => {
       yield* tick
       assert.strictEqual(
         list.innerHTML,
-        row("a", 0) + row("b", 1) + row("", 1) + row("d", 2)
+        row("", 0) + row("a", 1) + row("b", 1) + row("d", 2)
       )
       // Rows added to a list that has some are built the same way.
       root.send({ _tag: "Add", label: "e" })
@@ -414,7 +414,7 @@ describe("rows built from a copy", { concurrent: false }, () => {
       yield* tick
       assert.strictEqual(
         list.innerHTML,
-        row("a", 1) + row("b", 1) + row("", 1) + row("d", 2) + row("e", 0) +
+        row("", 1) + row("a", 1) + row("b", 1) + row("d", 2) + row("e", 0) +
           row("f", 1)
       )
     }).pipe(Effect.scoped))

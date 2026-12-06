@@ -51,9 +51,9 @@ const namedControls = Effect.gen(function*() {
         h.form.attr("data-keep", "yes").attr(
           "data-stale",
           client ? undefined : "yes"
-        ).children(
+        ).attr("action", client ? "javascript:alert(1)" : undefined).children(
           h.select.attr("name", "attributes").children(h.option("one")),
-          client && h.input.attr("name", "localName")
+          h.input.attr("name", "localName")
         )
     })
   const server = yield* HtmlServer.renderToHtml(form(false), {})
@@ -68,7 +68,8 @@ const namedControls = Effect.gen(function*() {
   )
   yield* root.adopted
   return container.querySelector("form") === served &&
-    !served.hasAttribute("data-stale")
+    !served.hasAttribute("data-stale") &&
+    !served.hasAttribute("action")
 })
 
 const groupedControls = Effect.gen(function*() {

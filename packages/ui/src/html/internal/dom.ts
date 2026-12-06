@@ -520,6 +520,30 @@ export const makeHost = (
     }
   }
 
+  const deliverEvent = (
+    inst: Kernel.Instance,
+    node: globalThis.Node,
+    name: string,
+    handler: any,
+    payload: () => unknown,
+    event: Event | undefined,
+    options: Html.PointerDownOptions | undefined
+  ): boolean => {
+    if (inst.closed) return false
+    if (handler?.["~fire"] !== undefined) {
+      return handler["~fire"](
+        payload(),
+        name,
+        (own: View.EventOptions) => sent(node, event, own)
+      )
+    }
+    const message = inst.message(handler, payload)
+    if (message === undefined) return false
+    sent(node, event, options)
+    Kernel.send(inst, message, name)
+    return true
+  }
+
   const dispatch = (
     node: globalThis.Node,
     name: string,
@@ -534,23 +558,13 @@ export const makeHost = (
     const inst = (row ?? rec!).inst
     const options = (rec!.v as View.Element<any, any>).eventOptions[name]
     if (options?.preventDefault === "always") event?.preventDefault()
-    const run = (): boolean => {
-      if (inst.closed) return false
-      if (handler?.["~fire"] !== undefined) {
-        return handler["~fire"](
-          payload(),
-          name,
-          (own: View.EventOptions) => sent(node, event, own)
-        )
-      }
-      const message = inst.message(handler, payload)
-      if (message === undefined) return false
-      sent(node, event, options)
-      Kernel.send(inst, message, name)
-      return true
+    if (step === undefined) {
+      deliverEvent(inst, node, name, handler, payload, event, options)
+    } else {
+      step(() =>
+        deliverEvent(inst, node, name, handler, payload, event, options)
+      )
     }
-    if (step === undefined) run()
-    else step(run)
     return true
   }
 

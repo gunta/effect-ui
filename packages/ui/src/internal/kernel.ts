@@ -1500,7 +1500,10 @@ export const createAll = (
       if (view.component !== likeOf) likeChild = undefined
       const rec = kids[index - from] = new Rec(view, undefined, undefined, inst)
       mountChild(inst, rec, false, likeChild)
-      if (likeChild === undefined) {
+      if (
+        likeChild === undefined ||
+        (rec.inst !== inst && rec.inst.rendered?.kids !== unmade)
+      ) {
         likeOf = view.component
         likeChild = copiedChild(inst, rec)
       }
@@ -1524,7 +1527,7 @@ export const createAll = (
 // component can be built from a copy of it: not a child that is waiting,
 // failed, or whose root `copies` rejects.
 const copiedChild = (owner: Instance, rec: Rec): Rec | undefined => {
-  if (rec.inst === owner) return undefined
+  if (rec.inst === owner || rec.inst.closed) return undefined
   const rendered = rec.inst.rendered
   return rendered !== undefined && copies(rendered.v) ? rendered : undefined
 }
@@ -2420,7 +2423,10 @@ const patchList = (
       if (view.component !== likeOf) likeChild = undefined
       const rec = out[index] = new Rec(view, undefined, undefined, inst)
       mountChild(inst, rec, false, likeChild)
-      if (likeChild === undefined) {
+      if (
+        likeChild === undefined ||
+        (rec.inst !== inst && rec.inst.rendered?.kids !== unmade)
+      ) {
         likeOf = view.component
         likeChild = copiedChild(inst, rec)
       }

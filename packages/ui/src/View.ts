@@ -2749,18 +2749,18 @@ const inPlaceOf = (
     const itemKey = key(item)
     if (key(before[index]) !== itemKey) {
       if (out === undefined) return tradedOf(state, items, index)
-      // The prefix is already rendered. Reconcile just the suffix where the keys moved.
-      reuse(
+      // The prefix is already rendered. Reconcile the moved suffix without a
+      // `changedHint`, since `patchChanged` would abort on the moved key anyway.
+      return reuse(
         state,
         items,
         key,
         selected,
         (next) => make(next, selected !== undefined && key(next) === selected),
-        changed,
+        undefined,
         out,
         index
       )
-      break
     }
     ;(out ??= nodes.slice())[index] = make(
       item,
@@ -3110,7 +3110,7 @@ class HelperImpl<Msg, Props> implements Helper<Msg, Props> {
       else {
         const changed = items.length === state.nodes.length ? [] : undefined
         nodes = reuse(state, items, key, selected, build, changed)
-        if (changed !== undefined) {
+        if (changed !== undefined && changed.length < items.length) {
           hints.set(nodes, changedHint(state.nodes, changed))
         }
       }
@@ -3563,10 +3563,11 @@ export interface TemplateDef {
   readonly root: Element<any, any>
   readonly keySlot: string | undefined
   /**
-   * How to reach the nodes the slots write, from a copy's root: step `i`
-   * reads node `i + 1`, the first child (`next[i]` 0) or the next sibling (1)
-   * of node `from[i]`. Node 0 is the root. A hole's `point`, and a handled
-   * element's, is the number of its node.
+   * How to reach the nodes the slots and handlers use, from a copy's root:
+   * step `i` reads node `i + 1`, the first child (`next[i]` 0) or the next
+   * sibling (1) of node `from[i]`. Node 0 is the root. `keep` lists the
+   * reached node numbers retained in each row's `points`; a hole's or
+   * handled element's `point` is `-1` for the root or an index into `keep`.
    */
   readonly walk: {
     readonly from: ReadonlyArray<number>
@@ -3585,9 +3586,10 @@ export interface TemplateDef {
   readonly handled: ReadonlyArray<
     {
       /**
-       * The number of the element's node, as a hole's `point`: a host finds
-       * which element an event came from by the node, not by where it is, as
-       * a node something else put in the row would move it.
+       * `-1` for the root, or the element's index in `walk.keep` (matching a
+       * hole's `point`): a host finds which element an event came from by the
+       * node, not by where it is, as a node something else put in the row
+       * would move it.
        */
       readonly point: number
       readonly target: TemplateTarget
