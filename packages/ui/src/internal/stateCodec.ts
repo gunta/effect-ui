@@ -20,7 +20,7 @@ const jsonCodecs = new WeakMap<object, JsonCodec>()
 // A Schema with no JSON form, such as one with a symbol key, throws when its
 // codec is built, which a suspended Schema defers until it parses that value.
 const forbid = (defect: unknown) =>
-  Exit.fail(new SchemaIssue.Forbidden({ message: String(defect) }))
+  Effect.fail(new SchemaIssue.Forbidden({ message: String(defect) }))
 /** @internal */
 export const jsonCodecOf = (schema: Schema.Codec<any, any>): JsonCodec => {
   let found = jsonCodecs.get(schema)
@@ -32,14 +32,15 @@ export const jsonCodecOf = (schema: Schema.Codec<any, any>): JsonCodec => {
       make: () => (input: unknown) => Effect.Effect<unknown, SchemaIssue.Issue>
     ) => {
       let parse: ReturnType<typeof make> | undefined
+      // Parsed as it's called, not when the result is run: a parse that ends
+      // at once gives an `Exit`, which its caller reads without a fiber.
       return (input: unknown) => {
         try {
           const out = (parse ??= make())(input)
-          if (
-            Exit.isExit(out) &&
-            (Exit.isSuccess(out) || !Cause.hasDies(out.cause))
-          ) return out
-          return Effect.catchDefect(out, forbid)
+          return Exit.isExit(out) &&
+              (Exit.isSuccess(out) || !Cause.hasDies(out.cause))
+            ? out
+            : Effect.catchDefect(out, forbid)
         } catch (defect) {
           return forbid(defect)
         }
@@ -100,18 +101,11 @@ export const stateCodecOf = (component: Component.Any): StateCodec => {
       found = {
         redacted: false,
         encode: (model) => codec.encode(model),
-        decode: (encoded) => {
-          const out = codec.decode(encoded)
-          if (Exit.isExit(out)) {
-            return Exit.isSuccess(out)
-              ? Exit.succeed({ model: out.value, results: undefined })
-              : out as Exit.Exit<never, SchemaIssue.Issue>
-          }
-          return Effect.mapEager(
-            out,
+        decode: (encoded) =>
+          Effect.mapEager(
+            codec.decode(encoded),
             (model) => ({ model, results: undefined })
           )
-        }
       }
     } else {
       const codec = jsonCodecOf(
@@ -160,14 +154,7 @@ export const encodePage = (
   if (
     collected === undefined || collected.length === 0 ||
     component.definition.collects === undefined
-  ) {
-    if (Exit.isExit(state)) {
-      return Exit.isSuccess(state)
-        ? Exit.succeed({ state: state.value, reported: undefined })
-        : state as Exit.Exit<never, SchemaIssue.Issue>
-    }
-    return Effect.mapEager(state, (state) => ({ state, reported: undefined }))
-  }
+  ) return Effect.mapEager(state, (state) => ({ state, reported: undefined }))
   const reported = encodeJson(reportsSchemaOf(component.definition), collected)
   return Effect.flatMapEager(
     state,

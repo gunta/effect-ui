@@ -324,8 +324,12 @@ export const isPlain = (element: Element<any, any>): boolean =>
  *
  * @internal
  */
-export const isPlainTag = (tag: string): boolean =>
-  tag !== "form" && tag !== "script" && !tag.includes("-")
+export const isPlainTag = (tag: string): boolean => {
+  if (tag.includes("-")) return false
+  // `h.el("FORM")` makes a form too.
+  const name = tag.length === 4 || tag.length === 6 ? tag.toLowerCase() : tag
+  return name !== "form" && name !== "script"
+}
 
 /**
  * What `onMount` stores: the issued mount, with its name, its args and the
@@ -793,9 +797,7 @@ export const isElementBuilder = (
  * @since 0.1.0
  */
 export const toNode = <Msg, R>(content: Content<Msg, R>): Node<Msg, R> =>
-  (content as Node<Msg, R>)._tag !== undefined
-    ? content as Node<Msg, R>
-    : elementFrom(content as ElementBuilder<Msg, any, any, any>)
+  content instanceof ElementBuilder ? elementFrom(content) : content
 
 /**
  * The element a builder describes, with the children it holds: what each
@@ -1117,8 +1119,8 @@ const childrenOf = <Msg>(
     ) {
       return children(inputs)
     } else {
-      const node: Node<Msg, any> = (input as Node<Msg, any>)._tag === undefined
-        ? elementFrom(input as ElementBuilder<Msg, any, any, any>)
+      const node: Node<Msg, any> = input instanceof ElementBuilder
+        ? elementFrom(input)
         : input as Node<Msg, any>
       if (node._tag === "Text") {
         if (node.text === "" || afterText) return children(inputs)
@@ -1243,10 +1245,7 @@ const copyBuilder = <B extends ElementBuilder<any, any, any, any>>(
     lastCopier = copier
     if (copier !== null) return new copier(builder) as B
   }
-  const out = Object.assign(Object.create(proto), builder)
-  // Not one the copier made, whatever its source was.
-  if (out[copied] !== undefined) out[copied] = undefined
-  return out
+  return Object.assign(Object.create(proto), builder)
 }
 
 /** Set on the builders a marked copier makes. Not enumerable by `for...in`, so not counted. */
@@ -2748,11 +2747,6 @@ export interface ListHint {
    * are 0 then.
    */
   readonly traded: number | undefined
-  /**
-   * When `true`, every old keyed node is replaced by a disjoint keyed node, so
-   * the runtime can clear the parent and build the new nodes directly.
-   */
-  readonly replace?: boolean | undefined
 }
 
 const hints = new WeakMap<ReadonlyArray<unknown>, ListHint>()
@@ -2940,152 +2934,45 @@ export interface LazyStore {
  * order, with some added, removed or changed in place, are matched without
  * a map.
  */
-const replaceHint = (base: ReadonlyArray<unknown>): ListHint => ({
-  base,
-  changed: undefined,
-  start: 0,
-  removed: 0,
-  added: 0,
-  traded: undefined,
-  replace: true
-})
-
-// Whether `ek` is the exact decimal string of non-negative safe integer `k`,
-// without allocating `String(k)`.
-const isDecimalKey = (ek: string | undefined, k: number): boolean => {
-  if (ek === undefined || !Number.isSafeInteger(k) || k < 0) return false
-  const len = ek.length
-  if (len === 0) return false
-  if (k === 0) return ek === "0"
-  if (ek.charCodeAt(0) <= 48 || ek.charCodeAt(0) > 57) return false
-  for (let i = 1; i < len; i++) {
-    const c = ek.charCodeAt(i)
-    if (c < 48 || c > 57) return false
-  }
-  return +ek === k
-}
-
-const keyMatchesElement = (k: unknown, node: Node<any, any>): boolean => {
-  if (node._tag !== "Element") return false
-  const ek = node.elementKey
-  if (typeof k === "string") return ek === k
-  if (typeof k === "number") return isDecimalKey(ek, k)
-  return false
-}
-
 const reuse = (
   state: ListState,
   items: ReadonlyArray<unknown>,
   key: (item: unknown) => unknown,
   selected: unknown,
-  make: (item: unknown, chosen: boolean) => Node<any, any>,
-  trackChanged: boolean
-): {
-  readonly nodes: Array<Node<any, any>>
-  readonly changed: Array<number> | undefined
-  readonly replace: boolean
-} => {
+  build: (item: unknown) => Node<any, any>,
+  changed: Array<number> | undefined
+): Array<Node<any, any>> => {
   const before = state.items
   const nodes = state.nodes
   const moved = selected !== state.selected
-  const len = items.length
-  const bLen = before.length
-  const out: Array<Node<any, any>> = new Array(len)
-  let changed: Array<number> | undefined = trackChanged ? [] : undefined
+  const out: Array<Node<any, any>> = new Array(items.length)
   let from = 0
-  let byKey: Map<unknown, number> | undefined
   let byItem: Map<unknown, number> | undefined
-  let allKeyed = bLen > 0 && len > 0
-  let matched = false
-  for (let index = 0; index < len; index++) {
+  for (let index = 0; index < items.length; index++) {
     const item = items[index]
     let was = -1
-    let itemKey: unknown = undefined
-    let hasKey = false
-    if (byKey !== undefined) {
-      itemKey = key(item)
-      hasKey = true
-      const at = byKey.get(itemKey)
-      if (at !== undefined) {
-        matched = true
-        if (before[at] === item) was = at
-      }
-    } else if (byItem !== undefined) {
-      was = byItem.get(item) ?? -1
-      if (was >= 0) matched = true
-    } else if (from < bLen && before[from] === item) {
-      was = from++
-      matched = true
-    } else if (from + 1 < bLen && before[from + 1] === item) {
+    if (from < before.length && before[from] === item) was = from++
+    else if (from + 1 < before.length && before[from + 1] === item) {
       was = from + 1
       from += 2
-      matched = true
-    } else if (
-      from < bLen &&
-      (hasKey = true, key(before[from]) === (itemKey = key(item)))
-    ) {
+    } else if (from < before.length && key(before[from]) === key(item)) {
       // An item given again changed, in its place: built again.
       from++
-      matched = true
     } else {
-      const map = new Map<unknown, number>()
-      for (let at = 0; at < bLen; at++) {
-        const bk = key(before[at])
-        if (allKeyed && !keyMatchesElement(bk, nodes[at]!)) allKeyed = false
-        map.set(bk, at)
-      }
-      if (map.size === bLen) {
-        byKey = map
-        if (!hasKey) {
-          itemKey = key(item)
-          hasKey = true
-        }
-        const at = byKey.get(itemKey)
-        if (at !== undefined) {
-          matched = true
-          if (before[at] === item) was = at
-        }
-      } else {
-        allKeyed = false
+      if (byItem === undefined) {
         byItem = new Map()
-        for (let at = 0; at < bLen; at++) byItem.set(before[at], at)
-        was = byItem.get(item) ?? -1
-        if (was >= 0) matched = true
+        for (let at = 0; at < before.length; at++) byItem.set(before[at], at)
       }
+      was = byItem.get(item) ?? -1
     }
-    let node: Node<any, any>
-    if (was >= 0) {
-      if (
-        !moved ||
-        ((hasKey ? itemKey : (hasKey = true, itemKey = key(item))) !==
-            selected &&
-          itemKey !== state.selected)
-      ) {
-        node = nodes[was]!
-      } else {
-        node = make(item, selected !== undefined && itemKey === selected)
-      }
-    } else {
-      const chosen = selected !== undefined &&
-        (hasKey ? itemKey : (hasKey = true, itemKey = key(item))) === selected
-      node = make(item, chosen)
-    }
-    out[index] = node
-    if (allKeyed && !matched) {
-      if (!keyMatchesElement(hasKey ? itemKey : key(item), node)) {
-        allKeyed = false
-      }
-    }
-    if (changed !== undefined && node !== nodes[index]) {
-      if (
-        was < 0 &&
-        key(before[index]) !== (hasKey ? itemKey : key(item))
-      ) changed = undefined
-      else changed.push(index)
-    }
+    const node = out[index] = was >= 0 &&
+        (!moved ||
+          (key(item) !== selected && key(item) !== state.selected))
+      ? nodes[was]!
+      : build(item)
+    if (changed !== undefined && node !== nodes[index]) changed.push(index)
   }
-  const replace = allKeyed && !matched && byKey !== undefined
-  return { nodes: out, changed: replace ? undefined : changed, replace }
+  return out
 }
 
 const sameArgs = (
@@ -3182,68 +3069,15 @@ class HelperImpl<Msg, Props> implements Helper<Msg, Props> {
   ): ReadonlyArray<Node<Msg, any>> {
     const key = options.key
     const selected = options.selected
-    const store = this.store
-    const lazies = store === undefined
-      ? undefined
-      : (store.lazy ??= new Lazies()) as Lazies
-    const state = lazies?.lists?.get(render)
-    // A list whose render another list of this render took is built whole.
-    if (
-      lazies === undefined || state?.round === lazies.round ||
-      state === undefined || state.items.length === 0
-    ) {
-      const len = items.length
-      const nodes: Array<Node<Msg, any>> = new Array(len)
-      for (let index = 0; index < len; index++) {
-        const item = items[index]
-        const content = render(
-          this,
-          item,
-          selected !== undefined && key(item) === selected
-        )
-        let node: Node<Msg, any>
-        if ((content as TemplateNode)["~t"] !== undefined) {
-          node = content as TemplateNode
-        } else {
-          node = toNode(content)
-          // A row's text would join its neighbours'.
-          if (node._tag === "Text") {
-            throw new Error(
-              "h.list: render an element for each item, not text"
-            )
-          }
-        }
-        nodes[index] = node
-      }
-      if (lazies === undefined || state?.round === lazies.round) return nodes
-      if (state === undefined) {
-        ;(lazies.lists ??= new Map()).set(render, {
-          items,
-          selected,
-          nodes,
-          at: undefined,
-          round: lazies.round
-        })
-      } else {
-        hints.delete(state.nodes)
-        state.items = items
-        state.selected = selected
-        state.nodes = nodes
-        state.at = undefined
-        state.round = lazies.round
-      }
-      lazies.listsUsed++
-      lists.add(nodes)
-      return nodes
-    }
     // `chosen`: whether the item is the selected one, for a caller that has
     // its key already.
     const make = (item: unknown, chosen: boolean) => {
       const content = render(this, item, chosen)
-      if ((content as TemplateNode)["~t"] !== undefined) {
-        return content as TemplateNode
-      }
-      const node = toNode(content)
+      // A template's element is a node already. Told apart by its field, not
+      // its class, so an app without templates doesn't keep the class.
+      const node = (content as TemplateNode)["~t"] !== undefined
+        ? content as TemplateNode
+        : toNode(content)
       // A row's text would join its neighbours'.
       if (node._tag === "Text") {
         throw new Error("h.list: render an element for each item, not text")
@@ -3252,12 +3086,23 @@ class HelperImpl<Msg, Props> implements Helper<Msg, Props> {
     }
     const build = (item: unknown) =>
       make(item, selected !== undefined && key(item) === selected)
+    const store = this.store
+    const lazies = store === undefined
+      ? undefined
+      : (store.lazy ??= new Lazies()) as Lazies
+    const state = lazies?.lists?.get(render)
+    // A list whose render another list of this render took is built whole.
+    if (lazies === undefined || state?.round === lazies.round) {
+      return items.map(build)
+    }
     // A hint the runtime didn't take is stale now, and would keep the arrays
     // before it.
-    hints.delete(state.nodes)
+    if (state !== undefined) hints.delete(state.nodes)
     let nodes: Array<Node<Msg, any>>
     let at: Map<unknown, number> | undefined
-    if (items === state.items) {
+    if (state === undefined || state.items.length === 0) {
+      nodes = items.map(build)
+    } else if (items === state.items) {
       at = state.at
       if (selected === state.selected) nodes = state.nodes
       else {
@@ -3270,18 +3115,10 @@ class HelperImpl<Msg, Props> implements Helper<Msg, Props> {
         }
         const changed: Array<number> = []
         if (at.size === items.length) {
-          const prevSel = state.selected
-          if (prevSel !== undefined) {
-            const index = at.get(prevSel)
+          for (const named of [state.selected, selected]) {
+            const index = named === undefined ? undefined : at.get(named)
             if (index !== undefined) {
-              nodes[index] = make(items[index], false)
-              changed.push(index)
-            }
-          }
-          if (selected !== undefined) {
-            const index = at.get(selected)
-            if (index !== undefined) {
-              nodes[index] = make(items[index], true)
+              nodes[index] = build(items[index])
               changed.push(index)
             }
           }
@@ -3294,7 +3131,7 @@ class HelperImpl<Msg, Props> implements Helper<Msg, Props> {
               named !== undefined &&
               (named === state.selected || named === selected)
             ) {
-              nodes[index] = make(items[index], named === selected)
+              nodes[index] = build(items[index])
               changed.push(index)
             }
           }
@@ -3309,30 +3146,35 @@ class HelperImpl<Msg, Props> implements Helper<Msg, Props> {
         : spliceOf(state, items, build)
       if (spliced !== undefined) nodes = spliced
       else {
-        const reused = reuse(
-          state,
-          items,
-          key,
-          selected,
-          make,
-          items.length === state.nodes.length
-        )
-        nodes = reused.nodes
-        if (reused.replace) {
-          hints.set(nodes, replaceHint(state.nodes))
-        } else if (reused.changed !== undefined) {
-          hints.set(nodes, changedHint(state.nodes, reused.changed))
+        const changed = items.length === state.nodes.length ? [] : undefined
+        nodes = reuse(state, items, key, selected, build, changed)
+        if (changed !== undefined) {
+          hints.set(nodes, changedHint(state.nodes, changed))
         }
       }
     }
-    state.items = items
-    state.selected = selected
-    state.nodes = nodes
-    state.at = at
-    state.round = lazies.round
+    if (state === undefined) {
+      ;(lazies.lists ??= new Map()).set(render, {
+        items,
+        selected,
+        nodes,
+        at,
+        round: lazies.round
+      })
+    } else {
+      state.items = items
+      state.selected = selected
+      state.nodes = nodes
+      state.at = at
+      state.round = lazies.round
+    }
     lazies.listsUsed++
     lists.add(nodes)
     return nodes
+  }
+  /** `TemplateHelper`'s, for a template's `build`: the helper is this one. */
+  handler(fn: DerivedHandler): unknown {
+    return makeDerivedHandler(fn)
   }
   keepAlive(this: any, alive: any, content?: any): unknown {
     const s = Object.create(this)
@@ -3390,7 +3232,7 @@ export interface PathSource {
   readonly path: string
 }
 
-const lazyPathSym = Symbol("lazyPath")
+const lazyPath: unique symbol = Symbol("@effect/ui/View/lazyPath")
 
 /**
  * Marks `view` as taking a `PathSource` for its path. Only views that
@@ -3400,7 +3242,7 @@ const lazyPathSym = Symbol("lazyPath")
  * @internal
  */
 export const readsPathLazily = <F extends object>(view: F): F => {
-  ;(view as Record<symbol, boolean>)[lazyPathSym] = true
+  ;(view as Record<symbol, boolean>)[lazyPath] = true
   return view
 }
 
@@ -3410,7 +3252,7 @@ export const readsPathLazily = <F extends object>(view: F): F => {
  * @internal
  */
 export const takesPathSource = (view: object): boolean =>
-  (view as Record<symbol, boolean>)[lazyPathSym] === true
+  (view as Record<symbol, boolean>)[lazyPath] === true
 
 /**
  * Builds the view helper for one render, with a vocabulary's element names
@@ -3503,7 +3345,7 @@ export const slotNodes = <Msg>(
 }
 
 /**
- * Extra helpers available on `h` inside `template` and `Html.template`.
+ * What the helper of a template's `build` adds to the vocabulary's helper.
  *
  * @stability experimental
  * @category models
@@ -3511,24 +3353,64 @@ export const slotNodes = <Msg>(
  */
 export interface TemplateHelper<Msg, Values> {
   /**
-   * Derives an event handler from the template's values when the event fires,
-   * rather than constructing a handler or message for every row when the view
-   * builds.
+   * A handler for an element of the template that reads the template's
+   * values when its event fires: `fn` gets the values the element was last
+   * rendered with, then the event's payload, and returns the message, or
+   * `undefined` to send none. A row then needs no message or function of
+   * its own for the handler, as a handler slot does.
    */
   readonly handler: <Payload = unknown>(
     fn: (values: Values, payload: Payload) => Msg | undefined
   ) => (payload: Payload) => Msg | undefined
 }
 
-const templateHandlerSym = Symbol("@effect/ui/View/templateHandler")
-
 type DerivedHandler = (values: any, payload: any) => unknown
 
+/** On what `h.handler` returns: the function it was given. */
+const derives: unique symbol = Symbol("@effect/ui/View/derives")
+
+const derivedOf = (handler: unknown): DerivedHandler | undefined =>
+  (handler as { readonly [derives]?: DerivedHandler } | null | undefined)
+    ?.[derives]
+
+// What a template's `build` puts on an element in place of a handler: the
+// template reads `fn` off it, so it's never called.
 const makeDerivedHandler = (fn: DerivedHandler) => {
-  const marker = (payload: unknown) => fn(undefined, payload)
-  ;(marker as unknown as Record<symbol, DerivedHandler>)[templateHandlerSym] =
-    fn
+  const marker = (): never => {
+    throw new Error("h.handler: its handler is for an element of the template")
+  }
+  ;(marker as { [derives]?: DerivedHandler })[derives] = fn
   return marker
+}
+
+// Whether a template is being defined, so the values of one built inside it
+// may be its slots.
+let defining = false
+
+// `fn` on an element of a template built with `values`. Inside another
+// template's `build`, a value that is that template's slot is read from its
+// values when the event fires, as an attribute or a text given a slot is.
+const derivedWith = (
+  fn: DerivedHandler,
+  values: Readonly<Record<string, unknown>>
+): Handler<any, any> => {
+  let outer: Array<string> | undefined
+  if (defining) {
+    for (const name in values) {
+      const slot = slotOf(values[name])
+      if (slot !== undefined) (outer ??= []).push(name, slot)
+      else noSlot(values[name], "given to a template built inside this one")
+    }
+  }
+  if (outer === undefined) return (payload: unknown) => fn(values, payload)
+  const slots = outer
+  return makeDerivedHandler((from, payload) => {
+    const own: Record<string, unknown> = { ...values }
+    for (let index = 0; index < slots.length; index += 2) {
+      own[slots[index]!] = from[slots[index + 1]!]
+    }
+    return fn(own, payload)
+  }) as Handler<any, any>
 }
 
 /**
@@ -3552,11 +3434,15 @@ const makeDerivedHandler = (fn: DerivedHandler) => {
  *
  * A text slot takes a string. An attribute slot takes a string, or
  * `undefined`, `null` or `false` to leave the attribute out. A handler slot
- * takes what `on` does, or `h.handler(($, payload) => ...)` to derive the
- * message from the template's values when the event fires. A slot that is an
- * element's only child, as in `h.tbody.children($.rows)`, also takes an array
- * of nodes, such as a list `h.list` returns, which the element holds: the
- * layout around a list can be a template, and a render patches only the list.
+ * takes what `on` does. A slot that is an element's only child, as in
+ * `h.tbody.children($.rows)`, also takes an array of nodes, such as a list
+ * `h.list` returns, which the element holds: the layout around a list can be
+ * a template, and a render patches only the list.
+ *
+ * A handler that only needs the template's values is written with
+ * `h.handler((values, payload) => message)` in place of a slot. It reads the
+ * values the element was last rendered with when its event fires, so a row
+ * of a long list makes no message or function for it.
  *
  * The browser host renders a template made with `Html.template` by copying
  * the nodes it built for the first one and writing the slots, and patches
@@ -3570,7 +3456,10 @@ const makeDerivedHandler = (fn: DerivedHandler) => {
  * @category constructors
  * @since 0.1.0
  */
-export const template = <Values extends Record<string, unknown>, H>(
+export const template = <
+  Values extends Record<string, unknown>,
+  H extends HelperBase<any, any>
+>(
   helper: H,
   build: (
     h: H & TemplateHelper<any, Values>,
@@ -3586,7 +3475,10 @@ export const template = <Values extends Record<string, unknown>, H>(
  *
  * @internal
  */
-export const makeTemplate = <Values extends Record<string, unknown>, H>(
+export const makeTemplate = <
+  Values extends Record<string, unknown>,
+  H extends HelperBase<any, any>
+>(
   helper: H,
   build: (
     h: H & TemplateHelper<any, Values>,
@@ -3594,13 +3486,19 @@ export const makeTemplate = <Values extends Record<string, unknown>, H>(
   ) => Content<any, any>,
   kernel: TemplateKernel | undefined
 ): (values: Values) => Element<any, Requirements<Values[keyof Values]>> => {
-  const templateHelper = Object.assign(Object.create(helper as object), {
-    handler: makeDerivedHandler
-  }) as H & TemplateHelper<any, Values>
-  const def = defineTemplate(
-    toNode(build(templateHelper, slotProxy as Values)),
-    kernel
-  )
+  const outer = defining
+  defining = true
+  let def: TemplateDef
+  try {
+    def = defineTemplate(
+      toNode(
+        build(helper as H & TemplateHelper<any, Values>, slotProxy as Values)
+      ),
+      kernel
+    )
+  } finally {
+    defining = outer
+  }
   return (values) => new TemplateNode(def, values)
 }
 
@@ -3614,18 +3512,6 @@ export const makeTemplate = <Values extends Record<string, unknown>, H>(
  */
 export interface TemplateKernel {
   readonly create: (inst: unknown, view: TemplateNode) => unknown
-  readonly createMany?:
-    | ((
-      inst: unknown,
-      parent: unknown,
-      views: ReadonlyArray<Node<any, any>>,
-      from: number,
-      to: number,
-      before: unknown,
-      kids: Array<unknown>,
-      base: number
-    ) => number)
-    | undefined
   readonly patch: (
     inst: unknown,
     rec: unknown,
@@ -3838,9 +3724,7 @@ const defineTemplate = (
       let derived: Record<string, DerivedHandler> | undefined
       for (const name in node.handlers) {
         const raw = node.handlers[name]
-        const fn = (raw as Record<symbol, DerivedHandler> | undefined)?.[
-          templateHandlerSym
-        ]
+        const fn = derivedOf(raw)
         if (fn !== undefined) {
           handlers[name] = fn
           ;(derived ??= {})[name] = fn
@@ -4085,12 +3969,9 @@ const fillSlots = (
   let handlers: Record<string, Handler<any, any>> | undefined
   for (const name in node.handlers) {
     const raw = node.handlers[name]
-    const fn = (raw as Record<symbol, DerivedHandler> | undefined)?.[
-      templateHandlerSym
-    ]
+    const fn = derivedOf(raw)
     if (fn !== undefined) {
-      handlers ??= { ...node.handlers }
-      handlers[name] = (payload: unknown) => fn(values, payload)
+      ;(handlers ??= { ...node.handlers })[name] = derivedWith(fn, values)
       continue
     }
     const slot = slotOf(raw)

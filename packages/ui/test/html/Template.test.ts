@@ -1047,7 +1047,7 @@ describe("Html.template", { concurrent: false }, () => {
             )
           )
       })
-      // Plain element view exposes a callable handler bound to the row's values.
+      // The element a row reads as has a handler that holds the row's values.
       const built = DerivedRow({
         id: 9,
         key: "9",
@@ -1064,7 +1064,6 @@ describe("Html.template", { concurrent: false }, () => {
         (link.handlers.click as (p: any) => any)({ button: 2 })
       )
 
-      // Browser mount, click, swap, replace, remove.
       const app = yield* container
       const root = yield* BrowserHost.mountEffect(DerivedList, {}, app)
       const list = () => app.querySelector("ul")!
@@ -1079,7 +1078,7 @@ describe("Html.template", { concurrent: false }, () => {
       assert.strictEqual(root.model()!.selected, 2)
       assert.deepStrictEqual(root.model()!.seen, ["select 2"])
 
-      // Ignoring event leaves default unprevented.
+      // A handler that returns no message leaves the event's default.
       const ignored = new MouseEvent("click", {
         bubbles: true,
         cancelable: true,
@@ -1090,7 +1089,7 @@ describe("Html.template", { concurrent: false }, () => {
       yield* tick
       assert.deepStrictEqual(root.model()!.seen, ["select 2"])
 
-      // 1-arg derived handler (remove button) works after swap.
+      // A row that moved sends its own values.
       root.send(Message.Swap({ from: 0, to: 2 }))
       yield* tick
       list().children[0]!.querySelector<HTMLElement>("button")!.click()
@@ -1101,7 +1100,7 @@ describe("Html.template", { concurrent: false }, () => {
       )
       assert.deepStrictEqual(root.model()!.seen, ["select 2", "remove 3"])
 
-      // Server rendering and hydration preserve derived handlers.
+      // Rows the server rendered dispatch once adopted.
       const rendered = yield* HtmlServer.renderToHtml(DerivedList, {})
       const hydrated = yield* Effect.acquireRelease(
         Effect.sync(() => {
@@ -1122,5 +1121,72 @@ describe("Html.template", { concurrent: false }, () => {
       hydrated.querySelectorAll<HTMLElement>("li button")[1]!.click()
       yield* tick
       assert.deepStrictEqual(hRoot.model()!.seen, ["remove 2"])
+    }).pipe(Effect.scoped))
+
+  it.effect("h.handler reads the values a kept element was last rendered with, an outer template's included", () =>
+    Effect.gen(function*() {
+      const Inner = Html.template<Message, {
+        readonly id: number
+        readonly label: string
+      }>((h, $) =>
+        h.a.on(
+          "click",
+          // A default counts for nothing: the payload is the event's.
+          h.handler((
+            values,
+            payload = { button: -1 } as Html.PointerPayload
+          ) =>
+            payload.button === 0 ? Message.Select({ id: values.id }) : undefined
+          )
+        ).children($.label)
+      )
+      const Outer = Html.template<Message, {
+        readonly id: number
+        readonly label: string
+      }>((h, $) =>
+        h.div.children(
+          Inner({ id: $.id, label: $.label }),
+          Inner({ id: 7, label: "fixed" })
+        )
+      )
+      const NestedDerived = Html.component({
+        name: "NestedDerived",
+        model: Model,
+        message: Message
+      }).make({
+        init: () => ({ items: itemsOf(1, 1), selected: 0, seen: [] }),
+        update,
+        view: (_h, model) =>
+          Outer({ id: model.items[0]!.id, label: model.items[0]!.label })
+      })
+      const built = Outer({ id: 3, label: "three" })
+      assert.deepStrictEqual(
+        built.children.map((child) =>
+          ((child as View.Element<Message>).handlers.click as (
+            payload: unknown
+          ) => unknown)({ button: 0 })
+        ),
+        [Message.Select({ id: 3 }), Message.Select({ id: 7 })]
+      )
+      const app = yield* container
+      const root = yield* BrowserHost.mountEffect(NestedDerived, {}, app)
+      const links = () => [...app.querySelectorAll<HTMLElement>("a")]
+      const before = links()
+      before[0]!.click()
+      yield* tick
+      root.send(Message.Set({ items: itemsOf(5, 1) }))
+      yield* tick
+      const after = links()
+      assert.strictEqual(after[0], before[0])
+      assert.strictEqual(after[1], before[1])
+      assert.strictEqual(app.innerHTML, "<div><a>item 5</a><a>fixed</a></div>")
+      after[0]!.click()
+      after[1]!.click()
+      yield* tick
+      assert.deepStrictEqual(root.model()!.seen, [
+        "select 1",
+        "select 5",
+        "select 7"
+      ])
     }).pipe(Effect.scoped))
 })

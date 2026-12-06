@@ -55,8 +55,6 @@ export interface Host<N = any> {
   readonly form?: ((node: N) => void) | undefined
   readonly setEvents: (node: N, record: Rec, first: boolean) => void
   readonly insert: (parent: N, node: N, before: N | null) => void
-  /** Appends a freshly created node that isn't in the document yet. */
-  readonly append?: ((parent: N, node: N) => void) | undefined
   readonly remove: (parent: N, node: N) => void
   readonly clear?: ((parent: N) => void) | undefined
   readonly createContainer?: (() => N) | undefined
@@ -78,12 +76,12 @@ export interface Host<N = any> {
   /** With `clone`: the record `setEvents` gave a node first. */
   readonly recOf?: ((node: N) => Rec | undefined) | undefined
   /**
-   * With `clone`: the nodes of a copy whose root is `root`, read as `walk`
-   * says, with `root` first. A host that has it renders `View.template`'s
+   * With `clone`: the nodes of a copy whose root is `root` that `walk`
+   * keeps, in its order. A host that has it renders `View.template`'s
    * elements from copies.
    */
   readonly pointsOf?:
-    | ((root: N, walk: View.TemplateDef["walk"]) => Array<N>)
+    | ((root: N, walk: View.TemplateDef["walk"]) => ReadonlyArray<N>)
     | undefined
   /**
    * With `pointsOf`: marks `node` as the root of `record`, an element a
@@ -91,9 +89,10 @@ export interface Host<N = any> {
    * the template's targets, finding the values in `record`.
    */
   readonly row?: ((node: N, record: Rec) => void) | undefined
-  /** With `row`: the DOM symbol property under which template roots store their record. */
-  readonly rowKey?: symbol | undefined
-  /** With `row`: notes the deepest handled element of a template rendered on this host. */
+  /**
+   * With `row`: told how deep a template's deepest element with handlers is
+   * below its root, once for each template the host renders.
+   */
   readonly templateDepth?: ((depth: number) => void) | undefined
   readonly commit?: (() => void) | undefined
   readonly unmounting?:
@@ -267,7 +266,8 @@ export interface Tree {
   ) => void
   readonly init: (inst: Instance) => Next
   readonly onEmit?: ((event: unknown) => unknown) | undefined
-  readonly log?: Recorder | undefined
+  /** Left out when nothing reads what happens. A runtime sets it for a send whose outcome it reports. */
+  log?: Recorder | undefined
   /** `false` when `log` has no use for renders starting and ending: they aren't logged then. */
   readonly logsRenders?: boolean | undefined
   /**
@@ -347,7 +347,7 @@ export class Rec {
   declare inst: Instance
   declare plain: boolean
   /** For an element a template made, the nodes its slots write. */
-  declare points: Array<unknown> | undefined
+  declare points: ReadonlyArray<unknown> | undefined
   constructor(
     v: View.Node<any, any>,
     node: unknown,
@@ -1248,7 +1248,13 @@ const keeperOf = (view: View.Child<any, any>): Keeper | undefined =>
     ? undefined
     : (view.component as Partial<Runnable>)["~kept"]
 
-/** @internal */
+/**
+ * Mounts the child `rec`'s view declares. `likeChild` is what a sibling of
+ * its component rendered, which `copiedChild` accepted: the child's view is
+ * built from a copy of its nodes if it has that shape.
+ *
+ * @internal
+ */
 export const mountChild = (
   owner: Instance,
   rec: Rec,
@@ -1472,76 +1478,56 @@ export const createAll = (
 ): Array<Rec> => {
   const host = inst.tree.host
   const kids: Array<Rec> = new Array(to - from)
-  const append = before === null ? host.append : undefined
   let like: Rec | undefined
-  let likeComp: unknown
+  let likeOf: unknown
   let likeChild: Rec | undefined
   for (let index = from; index < to; index++) {
     const view = views[index]!
     const kernel = (view as View.TemplateNode)["~t"]?.kernel
     if (kernel !== undefined && host.pointsOf !== undefined) {
-      if (kernel.createMany !== undefined && to - index > 1) {
-        index = kernel.createMany(
-          inst,
-          parent,
-          views,
-          index,
-          to,
-          before,
-          kids,
-          from
-        ) - 1
-        like = undefined
-        continue
-      }
       const made = kids[index - from] = kernel.create(
         inst,
         view as View.TemplateNode
       ) as Rec
-      if (append !== undefined) append(parent, made.node)
-      else host.insert(parent, made.node, before)
+      host.insert(parent, made.node, before)
       continue
     }
     if (
       view._tag === "Child" && view.alive === undefined &&
       host.clone !== undefined
     ) {
+      // A child of the component the last one was is built from a copy of
+      // that one's nodes, as an element is from its sibling's.
+      if (view.component !== likeOf) likeChild = undefined
       const rec = kids[index - from] = new Rec(view, undefined, undefined, inst)
-      const comp = view.component
-      const childLike = comp === likeComp ? likeChild : undefined
-      mountChild(inst, rec, false, childLike)
-      const mounted = rec.inst
-      if (childLike === undefined && mounted !== inst) {
-        const rendered = mounted.rendered
-        if (rendered !== undefined && copies(rendered.v)) {
-          likeComp = comp
-          likeChild = rendered
-        }
+      mountChild(inst, rec, false, likeChild)
+      if (likeChild === undefined) {
+        likeOf = view.component
+        likeChild = copiedChild(inst, rec)
       }
-      if (
-        append !== undefined && rec.kids === undefined &&
-        mounted.rendered?.node !== undefined
-      ) {
-        append(parent, mounted.rendered.node)
-      } else place(host, parent, rec, before)
+      place(host, parent, rec, before)
       continue
     }
     const copy = like === undefined ? undefined : createLike(inst, like, view)
     if (copy !== undefined) {
-      kids[index - from] = copy
-      if (append !== undefined && copy.node !== undefined) {
-        append(parent, copy.node)
-      } else place(host, parent, copy, before)
+      place(host, parent, kids[index - from] = copy, before)
     } else {
       const made = kids[index - from] = create(inst, view)
-      if (made.node !== undefined) {
-        if (append !== undefined) append(parent, made.node)
-        else host.insert(parent, made.node, before)
-      } else place(host, parent, made, before)
+      if (made.node !== undefined) host.insert(parent, made.node, before)
+      else place(host, parent, made, before)
       like = host.clone !== undefined && copies(made.v) ? made : undefined
     }
   }
   return kids
+}
+
+// What a child just mounted in `rec` rendered, if the next child of its
+// component can be built from a copy of it: not a child that is waiting,
+// failed, or whose root `copies` rejects.
+const copiedChild = (owner: Instance, rec: Rec): Rec | undefined => {
+  if (rec.inst === owner) return undefined
+  const rendered = rec.inst.rendered
+  return rendered !== undefined && copies(rendered.v) ? rendered : undefined
 }
 
 // Whether a created element's host nodes can be copied for its siblings, so
@@ -2145,18 +2131,13 @@ export const patchKids = (
     olds!.length === hint.base.length &&
     inst.tree.restores !== true
   ) {
-    if (hint.replace === true) {
-      if (host.clear !== undefined && inst.live === 0) {
-        host.clear(node)
-        rec.kids = createAll(inst, node, views)
-        return
-      }
-    } else if (hint.changed === undefined) {
+    if (hint.changed === undefined) {
       if (hint.traded !== undefined) {
         patchTraded(inst, node, olds!, views, hint.start, hint.traded)
       } else rec.kids = patchSplice(inst, node, olds!, views, hint)
       return
-    } else if (patchChanged(inst, olds!, views, hint.changed)) return
+    }
+    if (patchChanged(inst, olds!, views, hint.changed)) return
   }
   if (olds === undefined) {
     if (views.length > 0) rec.kids = createAll(inst, node, views)
@@ -2205,23 +2186,6 @@ const patchChanged = (
     const prev = old.v
     const view = views[at]!
     if (prev === view) continue
-    if (old.points !== undefined) {
-      const def = (view as View.TemplateNode)["~t"]
-      if (
-        def !== undefined &&
-        (prev as View.TemplateNode)["~t"] === def &&
-        (prev as View.Element<any, any>).elementKey ===
-          (view as View.Element<any, any>).elementKey
-      ) {
-        def.kernel!.patch(
-          inst,
-          old,
-          prev as View.TemplateNode,
-          view as View.TemplateNode
-        )
-        continue
-      }
-    }
     if (!pairs(prev, view)) return false
     olds[at] = patchPaired(inst, old, prev, view)
   }
@@ -2424,15 +2388,8 @@ const patchList = (
       else last = to
     } else (gone ??= []).push(old)
   }
-  if (
-    whole && gone !== undefined && gone.length === olds.length &&
-    host.clear !== undefined && inst.live === 0
-  ) {
-    host.clear(parent)
-    return createAll(inst, parent, views, 0, views.length, after)
-  }
   let like: Rec | undefined
-  let likeComp: unknown
+  let likeOf: unknown
   let likeChild: Rec | undefined
   for (let index = start; index <= end; index++) {
     const source = sources === undefined ? 0 : sources[index - start]!
@@ -2445,16 +2402,12 @@ const patchList = (
       view._tag === "Child" && view.alive === undefined &&
       host.clone !== undefined
     ) {
+      if (view.component !== likeOf) likeChild = undefined
       const rec = out[index] = new Rec(view, undefined, undefined, inst)
-      const comp = view.component
-      const childLike = comp === likeComp ? likeChild : undefined
-      mountChild(inst, rec, false, childLike)
-      if (childLike === undefined && rec.inst !== inst) {
-        const rendered = rec.inst.rendered
-        if (rendered !== undefined && copies(rendered.v)) {
-          likeComp = comp
-          likeChild = rendered
-        }
+      mountChild(inst, rec, false, likeChild)
+      if (likeChild === undefined) {
+        likeOf = view.component
+        likeChild = copiedChild(inst, rec)
       }
       continue
     }

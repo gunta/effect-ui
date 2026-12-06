@@ -600,13 +600,14 @@ const start = (
     if (reason !== undefined) return { _tag: "Ignored", reason }
     dispatching = inst
     outcome = undefined
-    const tree = inst.tree as { log: Kernel.Recorder | undefined }
-    const hadLog = tree.log
-    if (hadLog === undefined) tree.log = record
+    // A tree that logs nothing still tells this send how its message ended.
+    const tree = inst.tree
+    const logged = tree.log
+    tree.log = record
     try {
       recording.step(() => Kernel.send(inst, message))
     } finally {
-      if (hadLog === undefined) tree.log = undefined
+      tree.log = logged
       dispatching = undefined
     }
     return outcome ?? unchanged
@@ -735,6 +736,7 @@ const start = (
           }
           return routing === undefined ? first : routing.init(inst, first)
         },
+        // With no recorder, and none of these to tell, nothing reads an entry.
         log: silent && hydrating === undefined && routing === undefined &&
             hot === undefined && server === undefined
           ? undefined

@@ -58,7 +58,6 @@ const methods = [
   "setProp",
   "made",
   "insert",
-  "append",
   "clone",
   "pointsOf"
 ] as const

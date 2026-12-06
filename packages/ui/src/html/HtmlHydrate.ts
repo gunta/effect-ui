@@ -215,9 +215,10 @@ interface Held {
 
 interface Building {
   readonly node: Node
+  /** The attributes the view wants: the first, and the rest, which most elements don't have. */
   name0: string | undefined
   names: Array<string> | undefined
-  /** Distinct attributes confirmed present on `node` and wanted by the view. */
+  /** How many of the wanted attributes the served node had. */
   present: number
   /** The properties set on the node, as name/value pairs, written once its stale attributes are gone. */
   props: Array<unknown> | undefined
@@ -446,7 +447,6 @@ const between = (
   const host: Kernel.Host<Node> = {
     ...base,
     // Adopting nodes, it creates each one.
-    append: undefined,
     clone: undefined,
     pointsOf: undefined,
     createElement(tag, props) {
@@ -565,8 +565,13 @@ const between = (
         entry.written = true
         const { name0, names, present, props } = entry
         const element = node as Element
+        // Every attribute is one the view wants when they are as many as
+        // the wanted ones it has: only otherwise are its names read. A
+        // form's `attributes` may be a control of that name.
         if (
-          element.hasAttributes() && element.attributes.length !== present
+          element.hasAttributes() &&
+          (element.localName === "form" ||
+            element.attributes.length !== present)
         ) {
           let defined: boolean | undefined
           for (const name of element.getAttributeNames()) {
@@ -999,6 +1004,9 @@ export const decodeProps = <Props>(
           message: "the state has no ~props: render with includeProps: true"
         })
       )
-      : jsonCodecOf(component.props).decode(state["~props"]),
+      // Decoded when the effect runs, as the state may be read before then.
+      : Effect.suspend(() =>
+        jsonCodecOf(component.props).decode(state["~props"])
+      ),
     (issue) => new Schema.SchemaError(issue)
   ) as Effect.Effect<Props, Schema.SchemaError>

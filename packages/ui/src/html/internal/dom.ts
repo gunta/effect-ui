@@ -140,39 +140,32 @@ interface HostOptions {
   readonly step?: ((f: () => boolean) => boolean) | undefined
 }
 
-const noPoints: Array<globalThis.Node> = Object.freeze(
-  []
-) as unknown as Array<globalThis.Node>
+const noPoints: ReadonlyArray<globalThis.Node> = Object.freeze([])
 
 /**
- * The nodes of a template's copy `walk` keeps, read with the DOM's own
- * properties. Intermediate navigation nodes and the root aren't retained.
+ * The nodes of a template's copy that `walk` keeps, read with the DOM's own
+ * properties: the ones a slot or a handler is on. The walk passes through
+ * others to reach them, which a row doesn't hold on to.
  */
 const pointsOf = (
   root: globalThis.Node,
   walk: View.TemplateDef["walk"]
-): Array<globalThis.Node> => {
+): ReadonlyArray<globalThis.Node> => {
   const keep = walk.keep
-  const kLen = keep.length
-  if (kLen === 0) return noPoints
+  if (keep.length === 0) return noPoints
   const from = walk.from
   const next = walk.next
-  const fLen = from.length
-  const buf: Array<globalThis.Node> = new Array(fLen + 1)
-  buf[0] = root
-  for (let step = 0; step < fLen; step++) {
-    const node = buf[from[step]!]!
-    buf[step + 1] = next[step] === 0 ? node.firstChild! : node.nextSibling!
+  const reached: Array<globalThis.Node> = new Array(from.length + 1)
+  reached[0] = root
+  for (let step = 0; step < from.length; step++) {
+    const node = reached[from[step]!]!
+    reached[step + 1] = next[step] === 0 ? node.firstChild! : node.nextSibling!
   }
-  if (kLen === 4) {
-    return [buf[keep[0]!]!, buf[keep[1]!]!, buf[keep[2]!]!, buf[keep[3]!]!]
+  const points: Array<globalThis.Node> = new Array(keep.length)
+  for (let index = 0; index < keep.length; index++) {
+    points[index] = reached[keep[index]!]!
   }
-  if (kLen === 2) return [buf[keep[0]!]!, buf[keep[1]!]!]
-  if (kLen === 1) return [buf[keep[0]!]!]
-  if (kLen === 3) return [buf[keep[0]!]!, buf[keep[1]!]!, buf[keep[2]!]!]
-  const out: Array<globalThis.Node> = new Array(kLen)
-  for (let index = 0; index < kLen; index++) out[index] = buf[keep[index]!]!
-  return out
+  return points
 }
 
 /** @internal */
@@ -763,64 +756,6 @@ export const makeHost = (
     const name = event.type
     const path = event.composedPath() as Array<Node>
     const custom = view !== null && event instanceof view.CustomEvent
-    if (name === "click" && !custom) {
-      for (let index = 0; index < path.length; index++) {
-        const node = path[index]!
-        if (node === container) return
-        const rec = targetOf(node)
-        const row = foundRow
-        const derived = row === undefined
-          ? undefined
-          : (rec as unknown as View.TemplateTarget).derived?.click
-        if (
-          derived !== undefined && step === undefined && derived.length <= 1
-        ) {
-          const inst = row!.inst
-          const opts = (rec!.v as View.Element<any, any>).eventOptions.click
-          if (opts?.preventDefault === "always") event.preventDefault()
-          const values = (row!.v as View.TemplateNode).values
-          const message = inst.message(derived, () => values)
-          if (message !== undefined) {
-            if (opts?.preventDefault === true) event.preventDefault()
-            Kernel.send(inst, message, "click")
-          }
-          return
-        }
-        const handler = handlerIn(rec, row, "click")
-        if (handler === undefined) continue
-        if (
-          step === undefined && typeof handler !== "function" &&
-          handler?.["~fire"] === undefined
-        ) {
-          const inst = (row ?? rec!).inst
-          const opts = (rec!.v as View.Element<any, any>).eventOptions.click
-          if (opts !== undefined) {
-            if (
-              opts.preventDefault === "always" ||
-              (!inst.closed && opts.preventDefault === true)
-            ) event.preventDefault()
-          }
-          if (!inst.closed) Kernel.send(inst, handler, "click")
-          return
-        }
-        const target = path[0] ?? event.target as Node
-        dispatch(
-          node,
-          "click",
-          () =>
-            payloadOf(
-              "click",
-              event,
-              target,
-              node as globalThis.Element,
-              lastPointer
-            ),
-          event
-        )
-        return
-      }
-      return
-    }
     if (name === "pointermove" && !custom) {
       return queueMove(event as PointerEvent, path)
     }
@@ -1161,9 +1096,6 @@ export const makeHost = (
         }
       }
     },
-    append(parent: Node, node) {
-      parent.appendChild(node)
-    },
     remove(parent, node) {
       if (shown.size > 0) closeShownIn(node, true)
       parent.removeChild(node)
@@ -1183,7 +1115,6 @@ export const makeHost = (
     row(node, rec) {
       ;(node as unknown as Recorded)[rowRecord] = rec
     },
-    rowKey: rowRecord,
     templateDepth(depth) {
       if (depth > templateDepth) templateDepth = depth
     },

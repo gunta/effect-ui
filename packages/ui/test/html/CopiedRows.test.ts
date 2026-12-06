@@ -325,4 +325,76 @@ describe("rows built from a copy", { concurrent: false }, () => {
       yield* tick
       assert.strictEqual(input.value, "b")
     }).pipe(Effect.scoped))
+
+  it.effect("child components of one shape built from a copy keep their own state and handlers", () =>
+    Effect.gen(function*() {
+      const Counter = Html.component({
+        name: "Counter",
+        props: Schema.Struct({ label: Schema.String }),
+        model: Schema.Number,
+        message: Schema.Literal("ClickedIncrement")
+      }).make({
+        init: () => 0,
+        update: ($) => $.model + 1,
+        // A row without a label has another shape, so it's built on its own.
+        view: (h, count) =>
+          h.props.label === ""
+            ? h.li.children(
+              h.button.on("click", "ClickedIncrement").children(String(count))
+            )
+            : h.li.children(
+              h.span.children(h.props.label),
+              h.button.on("click", "ClickedIncrement").children(String(count))
+            )
+      })
+      const Counters = Html.component({
+        name: "Counters",
+        model: Schema.Array(Schema.String),
+        message: UiSchema.TaggedEnum({ Add: { label: Schema.String } })
+      }).make({
+        init: () => ["a", "b", "", "d"],
+        update: ($, message) => [...$.model, message.label],
+        view: (h, labels) =>
+          h.ul.children(
+            labels.map((label, index) =>
+              Counter(h, { key: String(index), props: { label } })
+            )
+          )
+      })
+      const row = (label: string, count: number) =>
+        `<li>${
+          label === "" ? "" : `<span>${label}</span>`
+        }<button>${count}</button></li>`
+      const app = yield* container
+      const root = yield* BrowserHost.mountEffect(Counters, {}, app)
+      const list = app.querySelector("ul")!
+      const press = (index: number) =>
+        list.children[index]!.querySelector("button")!.click()
+      assert.strictEqual(
+        list.innerHTML,
+        row("a", 0) + row("b", 0) + row("", 0) + row("d", 0)
+      )
+      press(1)
+      press(2)
+      press(3)
+      press(3)
+      yield* tick
+      assert.strictEqual(
+        list.innerHTML,
+        row("a", 0) + row("b", 1) + row("", 1) + row("d", 2)
+      )
+      // Rows added to a list that has some are built the same way.
+      root.send({ _tag: "Add", label: "e" })
+      yield* tick
+      root.send({ _tag: "Add", label: "f" })
+      yield* tick
+      press(5)
+      press(0)
+      yield* tick
+      assert.strictEqual(
+        list.innerHTML,
+        row("a", 1) + row("b", 1) + row("", 1) + row("d", 2) + row("e", 0) +
+          row("f", 1)
+      )
+    }).pipe(Effect.scoped))
 })

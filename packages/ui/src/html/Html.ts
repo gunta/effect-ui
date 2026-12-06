@@ -2272,6 +2272,39 @@ export const component: Component.Define<Elements> = Component
  * })
  * ```
  *
+ * A handler that needs only the row's values is written with `h.handler`
+ * in place of a slot: it reads the values the row was last rendered with
+ * when its event fires, and the event's payload after them, so a row makes
+ * no message for it.
+ *
+ * **Example** (A row whose link reads its values when clicked)
+ *
+ * ```ts
+ * import { Html } from "@effect/ui/html"
+ *
+ * type Msg = { readonly _tag: "Select"; readonly id: number }
+ * const Row = Html.template<Msg, {
+ *   readonly id: number
+ *   readonly key: string
+ *   readonly label: string
+ * }>((h, $) =>
+ *   h.tr.key($.key).children(
+ *     h.td.children(
+ *       h.a.on(
+ *         "click",
+ *         h.handler((values, payload) =>
+ *           payload.button === 0
+ *             ? { _tag: "Select", id: values.id }
+ *             : undefined
+ *         )
+ *       ).children($.label)
+ *     )
+ *   )
+ * )
+ *
+ * const row = Row({ id: 1, key: "1", label: "First" })
+ * ```
+ *
  * A slot that is an element's only child takes text, or an array of nodes,
  * such as `h.list` returns: the layout around a list can be a template, and a
  * render then patches only the list.

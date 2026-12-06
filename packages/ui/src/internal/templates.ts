@@ -17,13 +17,6 @@ import {
   unmade
 } from "./kernel.ts"
 
-const textOf = (value: unknown): string =>
-  typeof value === "string"
-    ? value
-    : value === undefined || value === null || value === false
-    ? ""
-    : String(value)
-
 // Writes an attribute slot that held `was` and now holds `value`.
 const writeAttr = (
   host: Host,
@@ -32,23 +25,25 @@ const writeAttr = (
   value: unknown,
   was: unknown
 ): void => {
-  const to = value === undefined || value === null || value === false
-    ? undefined
-    : String(value)
-  const from = was === undefined || was === null || was === false
-    ? undefined
-    : String(was)
-  host.setAttr(node, hole.name, to, from)
+  const to = View.slotValue(value)
+  const from = View.slotValue(was)
+  host.setAttr(
+    node,
+    hole.name,
+    to === undefined ? undefined : String(to),
+    from === undefined ? undefined : String(from)
+  )
 }
 
-const pointNode = (
-  root: unknown,
-  points: Array<unknown>,
-  point: number
-): unknown => point < 0 ? root : points[point]
+// The node of a copy at `point`: the copy's root, which its points leave
+// out, or one of them.
+const pointNode = (rec: Rec, point: number): unknown =>
+  point < 0 ? rec.node : rec.points![point]
 
-// Returns the host's blank copy for `def` in `inst.tree`, building it and
-// registering its events once per tree.
+// The nodes the host built for `def` in this tree, which its elements are
+// copied from. The first of the template listens for its events: the host
+// finds an element's handlers from the marked root, through a record of
+// its own, as a host, such as hydration's, may read the instance off it.
 const copyOf = (inst: Instance, def: View.TemplateDef): unknown => {
   const tree = inst.tree
   let copy = tree.lastTemplate === def
@@ -79,155 +74,41 @@ const copyOf = (inst: Instance, def: View.TemplateDef): unknown => {
 const createTemplate = (inst: Instance, view: View.TemplateNode): Rec => {
   const host = inst.tree.host
   const def = view["~t"]
-  const copy = copyOf(inst, def)
-  const node = host.clone!(copy)
-  const points = host.pointsOf!(node, def.walk)
+  const node = host.clone!(copyOf(inst, def))
   const values = view.values
+  const rec = new Rec(view, node, def.parent ? unmade : undefined, inst)
+  rec.points = host.pointsOf!(node, def.walk)
   // The copy holds a space in a text slot, so every one is written.
   const texts = def.texts
   for (let index = 0; index < texts.length; index++) {
     const hole = texts[index]!
-    host.setText(
-      pointNode(node, points, hole.point),
-      textOf(values[hole.slot])
-    )
+    host.setText(pointNode(rec, hole.point), View.slotText(values[hole.slot]))
   }
   // And nothing in an attribute slot.
   const attrs = def.attrs
   for (let index = 0; index < attrs.length; index++) {
     const hole = attrs[index]!
-    const value = values[hole.slot]
-    if (value !== undefined && value !== null && value !== false) {
+    const value = View.slotValue(values[hole.slot])
+    if (value !== undefined) {
       host.setAttr(
-        pointNode(node, points, hole.point),
+        pointNode(rec, hole.point),
         hole.name,
         String(value),
         undefined
       )
     }
   }
-  const rec = new Rec(view, node, def.parent ? unmade : undefined, inst)
-  rec.points = points
   // A content slot holds text as a text slot does, or nodes.
   const contents = def.contents
   for (let index = 0; index < contents.length; index++) {
     const hole = contents[index]!
     const value = values[hole.slot]
     if (Array.isArray(value)) fillContent(inst, rec, hole, value)
-    else host.setText(pointNode(node, points, hole.point), textOf(value))
+    else host.setText(pointNode(rec, hole.point), View.slotText(value))
   }
+  // Only a template with handlers needs its rows found from their nodes.
   if (def.handled.length > 0) host.row?.(node, rec)
   return rec
-}
-
-const noDomPoints: Array<globalThis.Node> = Object.freeze(
-  []
-) as unknown as Array<globalThis.Node>
-
-// Walks a cloned DOM node using a fresh New-Space buffer (avoiding Old-Space
-// write barriers) and returns only the kept points.
-const walkDom = (
-  root: globalThis.Node,
-  from: ReadonlyArray<number>,
-  next: ReadonlyArray<number>,
-  keep: ReadonlyArray<number>
-): Array<globalThis.Node> => {
-  const kLen = keep.length
-  if (kLen === 0) return noDomPoints
-  const fLen = from.length
-  const buf: Array<globalThis.Node> = new Array(fLen + 1)
-  buf[0] = root
-  for (let step = 0; step < fLen; step++) {
-    const cur = buf[from[step]!]!
-    buf[step + 1] = next[step] === 0 ? cur.firstChild! : cur.nextSibling!
-  }
-  if (kLen === 4) {
-    return [buf[keep[0]!]!, buf[keep[1]!]!, buf[keep[2]!]!, buf[keep[3]!]!]
-  }
-  if (kLen === 2) return [buf[keep[0]!]!, buf[keep[1]!]!]
-  if (kLen === 1) return [buf[keep[0]!]!]
-  if (kLen === 3) return [buf[keep[0]!]!, buf[keep[1]!]!, buf[keep[2]!]!]
-  const points: Array<globalThis.Node> = new Array(kLen)
-  for (let j = 0; j < kLen; j++) points[j] = buf[keep[j]!]!
-  return points
-}
-
-// Creates a contiguous run of elements of one template and places them into
-// `parent`, hoisting per-template lookups out of the row loop. Returns the
-// index of the first view after the run.
-const createManyTemplates = (
-  inst: Instance,
-  parent: unknown,
-  views: ReadonlyArray<View.Node<any, any>>,
-  from: number,
-  to: number,
-  before: unknown,
-  kids: Array<unknown>,
-  base: number
-): number => {
-  const def = (views[from] as View.TemplateNode)["~t"]
-  const host = inst.tree.host
-  const copy = copyOf(inst, def)
-  const texts = def.texts
-  const attrs = def.attrs
-  const contents = def.contents
-  const tLen = texts.length
-  const aLen = attrs.length
-  const cLen = contents.length
-  const parentKids = def.parent ? unmade : undefined
-  const rowKey = def.handled.length > 0 ? host.rowKey : undefined
-
-  if (host.rowKey !== undefined && cLen === 0) {
-    const domCopy = copy as globalThis.Node
-    const domParent = parent as globalThis.Node
-    const domBefore = before as globalThis.Node | null
-    const { from: wFrom, keep: wKeep, next: wNext } = def.walk
-    const setAttr = host.setAttr
-    let index = from
-    for (; index < to; index++) {
-      const view = views[index] as View.TemplateNode
-      if (view["~t"] !== def) break
-      const node = domCopy.cloneNode(true)
-      const points = walkDom(node, wFrom, wNext, wKeep)
-      const values = view.values
-      for (let j = 0; j < tLen; j++) {
-        const hole = texts[j]!
-        ;((hole.point < 0 ? node : points[hole.point]) as globalThis.Text)
-          .data = textOf(values[hole.slot])
-      }
-      for (let j = 0; j < aLen; j++) {
-        const hole = attrs[j]!
-        const value = values[hole.slot]
-        if (value !== undefined && value !== null && value !== false) {
-          setAttr(
-            hole.point < 0 ? node : points[hole.point],
-            hole.name,
-            String(value),
-            undefined
-          )
-        }
-      }
-      const rec = new Rec(view, node, parentKids, inst)
-      rec.points = points
-      if (rowKey !== undefined) (node as any)[rowKey] = rec
-      kids[index - base] = rec
-      if (domBefore === null) domParent.appendChild(node)
-      else domParent.insertBefore(node, domBefore)
-    }
-    return index
-  }
-
-  let index = from
-  const append = before === null ? host.append : undefined
-  for (; index < to; index++) {
-    const view = views[index] as View.TemplateNode
-    if (view["~t"] !== def) break
-    const made = createTemplate(inst, view)
-    kids[index - base] = made
-    if (append !== undefined) append(parent, made.node)
-    else host.insert(parent, made.node, before)
-  }
-  return index
 }
 
 const noViews: ReadonlyArray<View.Node<any, any>> = Object.freeze([])
@@ -251,14 +132,11 @@ const contentRec = (inst: Instance, rec: Rec, hole: View.TemplateHole): Rec => {
   let kids = rec.kids
   if (kids === undefined || kids === unmade) {
     const contents = (rec.v as View.TemplateNode)["~t"].contents
-    const points = rec.points!
-    const root = rec.node
     kids = rec.kids = new Array(contents.length)
     for (let index = 0; index < contents.length; index++) {
-      const owner = contents[index]!.owner
       kids[index] = new Rec(
         contentView(noViews),
-        owner < 0 ? root : points[owner],
+        pointNode(rec, contents[index]!.owner),
         undefined,
         inst
       )
@@ -275,15 +153,10 @@ const patchNodes = (
   views: ReadonlyArray<View.Node<any, any>>
 ): void => {
   slot.plain = false
-  const current = slot.v as { children: ReadonlyArray<View.Node<any, any>> }
-  patchKids(
-    inst,
-    slot,
-    parent,
-    current as unknown as View.Element<any, any>,
-    views
-  )
-  current.children = views
+  // The slot's own view, which nothing else holds, takes the nodes.
+  const view = slot.v as { children: typeof views }
+  patchKids(inst, slot, parent, view as View.Element<any, any>, views)
+  view.children = views
 }
 
 // Puts nodes in a content slot that holds text: its text node is taken out,
@@ -294,9 +167,8 @@ const fillContent = (
   hole: View.TemplateHole,
   value: ReadonlyArray<unknown>
 ): void => {
-  const points = rec.points!
-  const parent = hole.owner < 0 ? rec.node : points[hole.owner]
-  inst.tree.host.remove(parent, pointNode(rec.node, points, hole.point))
+  const parent = pointNode(rec, hole.owner)
+  inst.tree.host.remove(parent, pointNode(rec, hole.point))
   patchNodes(inst, contentRec(inst, rec, hole), parent, View.nodesIn(value))
 }
 
@@ -312,8 +184,7 @@ const patchContent = (
   if (!Array.isArray(was)) {
     return fillContent(inst, rec, hole, value as ReadonlyArray<unknown>)
   }
-  const points = rec.points!
-  const parent = hole.owner < 0 ? rec.node : points[hole.owner]
+  const parent = pointNode(rec, hole.owner)
   const slot = rec.kids![hole.index]!
   if (Array.isArray(value)) {
     return patchNodes(inst, slot, parent, View.nodesIn(value))
@@ -321,9 +192,9 @@ const patchContent = (
   // Text again: the nodes go, and the text node comes back.
   patchNodes(inst, slot, parent, noViews)
   const host = inst.tree.host
-  const textNode = pointNode(rec.node, points, hole.point)
-  host.setText(textNode, textOf(value))
-  host.insert(parent, textNode, null)
+  const text = pointNode(rec, hole.point)
+  host.setText(text, View.slotText(value))
+  host.insert(parent, text, null)
 }
 
 // Patches an element a template made with the slots of the same template's
@@ -349,19 +220,13 @@ const patchTemplate = (
     if (restores) restore(host, rec)
     return
   }
-  const points = rec.points!
-  const root = rec.node
   const def = view["~t"]
-  const dom = host.rowKey !== undefined
   const texts = def.texts
   for (let index = 0; index < texts.length; index++) {
     const hole = texts[index]!
     const value = after[hole.slot]
     if (value !== before[hole.slot]) {
-      const target = hole.point < 0 ? root : points[hole.point]
-      const text = textOf(value)
-      if (dom) (target as globalThis.Text).data = text
-      else host.setText(target, text)
+      host.setText(pointNode(rec, hole.point), View.slotText(value))
     }
   }
   const attrs = def.attrs
@@ -370,13 +235,7 @@ const patchTemplate = (
     const value = after[hole.slot]
     const was = before[hole.slot]
     if (value !== was) {
-      writeAttr(
-        host,
-        hole,
-        hole.point < 0 ? root : points[hole.point],
-        value,
-        was
-      )
+      writeAttr(host, hole, pointNode(rec, hole.point), value, was)
     }
   }
   const contents = def.contents
@@ -390,12 +249,7 @@ const patchTemplate = (
       }
     } else if (Array.isArray(value) || Array.isArray(was)) {
       patchContent(inst, rec, hole, was, value)
-    } else {
-      const target = hole.point < 0 ? root : points[hole.point]
-      const text = textOf(value)
-      if (dom) (target as globalThis.Text).data = text
-      else host.setText(target, text)
-    }
+    } else host.setText(pointNode(rec, hole.point), View.slotText(value))
   }
 }
 
@@ -420,6 +274,5 @@ export const kidViews = (
  */
 export const kernel: View.TemplateKernel = {
   create: createTemplate as View.TemplateKernel["create"],
-  createMany: createManyTemplates as View.TemplateKernel["createMany"],
   patch: patchTemplate as View.TemplateKernel["patch"]
 }
