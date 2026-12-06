@@ -93,7 +93,7 @@ describe("article", () => {
       `${source.split("\n---\n")[0]}\n---\n${section}`,
       {} as Snippets
     )
-    assert.include(exported, "| Effect UI | 4.12× |")
+    assert.include(exported, "| Effect UI | 1.69× |")
     assert.include(
       exported,
       "| Workload | Vanilla JS | Effect UI | React | Vue | Svelte | Solid |"

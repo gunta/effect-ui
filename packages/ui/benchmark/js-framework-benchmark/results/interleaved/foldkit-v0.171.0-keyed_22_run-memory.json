@@ -1,0 +1,16 @@
+{
+  "framework": "foldkit-v0.171.0-keyed",
+  "keyed": true,
+  "benchmark": "22_run-memory",
+  "type": "memory",
+  "values": {
+    "DEFAULT": {
+      "min": 6.112179756164551,
+      "max": 6.112179756164551,
+      "median": 6.112179756164551,
+      "mean": 6.112179756164551,
+      "stddev": null,
+      "values": [6.112179756164551]
+    }
+  }
+}

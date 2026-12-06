@@ -642,6 +642,12 @@ export const mountRoot = (
     )
     // `defineElement` instances skip `Controllables`: a paused copy of the element would mount itself.
     if (shared !== undefined) return root
+    const currentControllables = Context.get(outer, Controllables)
+    const activeControllables =
+      attached !== undefined && currentControllables === defaultControllables
+        ? attached.controllables
+        : currentControllables
+    if (activeControllables === defaultControllables) return root
     const controlled = controllable(
       component,
       root,
@@ -652,11 +658,6 @@ export const mountRoot = (
       () => hold(container, false)
     )
     mounted.set(controlled, root)
-    const currentControllables = Context.get(outer, Controllables)
-    const activeControllables =
-      attached !== undefined && currentControllables === defaultControllables
-        ? attached.controllables
-        : currentControllables
     const unregister = activeControllables.register(controlled)
     yield* Effect.addFinalizer(() =>
       Effect.andThen(

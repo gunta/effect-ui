@@ -45,10 +45,23 @@ const closeOf = (open: Node, path: string): Node | null => {
   return null
 }
 
-const matches = (node: Node, tag: string | null): boolean =>
-  tag === null
-    ? node.nodeType === TEXT
-    : (node as Element).localName === tag
+const elementLocalName = (element: Element): string => {
+  const local = element.localName
+  if (typeof local === "string") return local
+  // A `<form>` control named `localName` shadows `Element.prototype.localName`.
+  return Object.getOwnPropertyDescriptor(
+    element.ownerDocument.defaultView?.Element.prototype ?? Element.prototype,
+    "localName"
+  )?.get?.call(element) ?? ""
+}
+
+const matches = (node: Node, tag: string | null): boolean => {
+  if (tag === null) return node.nodeType === TEXT
+  if (node.nodeType !== ELEMENT) return false
+  const local = (node as Element).localName
+  return local === tag ||
+    (typeof local !== "string" && elementLocalName(node as Element) === tag)
+}
 
 const inDefined = (element: Element): boolean => {
   // A parsed document has no window, so nothing in it is defined.
@@ -215,6 +228,9 @@ interface Held {
 
 interface Building {
   readonly node: Node
+  readonly form: boolean
+  /** The attributes the view wants: the first, and the rest, which most elements don't have. */
+  name0: string | undefined
   names: Array<string> | undefined
   /** The properties set on the node, as name/value pairs, written once its stale attributes are gone. */
   props: Array<unknown> | undefined
@@ -247,6 +263,8 @@ const between = (
   ) span.push(node)
   const stack: Array<Building> = [{
     node: container,
+    form: false,
+    name0: undefined,
     names: undefined,
     props: undefined,
     written: false,
@@ -440,10 +458,13 @@ const between = (
 
   const host: Kernel.Host<Node> = {
     ...base,
+    // Adopting nodes, it creates each one.
+    clone: undefined,
+    pointsOf: undefined,
     createElement(tag, props) {
       const node = take(tag)
       if (node === null) {
-        const element = tag === "form"
+        const element = tag.toLowerCase() === "form"
           ? container.ownerDocument!.createElement(tag)
           : base.createElement(tag, props)
         fresh.add(element)
@@ -454,6 +475,8 @@ const between = (
       }
       stack.push({
         node,
+        form: tag.toLowerCase() === "form",
+        name0: undefined,
         names: undefined,
         props: undefined,
         written: false,
@@ -501,16 +524,30 @@ const between = (
       const entry = building(node)
       if (entry !== undefined) {
         const element = node as Element
-        const normalized = attributeOf(element, name)
-        if (normalized === undefined) return
-        if (
-          value !== undefined &&
-          url.blockedAttribute(element.localName, normalized, value)
-        ) {
-          value = undefined
+        let normalized: string | undefined
+        if (name === "class") {
+          normalized = "class"
+        } else {
+          normalized = attributeOf(element, name)
+          if (normalized === undefined) return
+          if (
+            value !== undefined &&
+            url.blockedAttribute(
+              entry.form ? "form" : element.localName,
+              normalized,
+              value
+            )
+          ) {
+            value = undefined
+          }
         }
-        if (value !== undefined) (entry.names ??= []).push(normalized)
         const served = element.getAttribute(normalized)
+        if (value !== undefined) {
+          if (entry.name0 === undefined) entry.name0 = normalized
+          else if (entry.name0 !== normalized) {
+            ;(entry.names ??= []).push(normalized)
+          }
+        }
         if (value === undefined ? served === null : served === value) return
         return base.setAttr(node, name, value, served ?? undefined)
       }
@@ -522,7 +559,10 @@ const between = (
         return writeProp(node, name, value)
       }
       // A controlled property keeps the attribute the server wrote for it.
-      if (base.controlled?.has(name) === true) (entry.names ??= []).push(name)
+      if (base.controlled?.has(name) === true) {
+        if (entry.name0 === undefined) entry.name0 = name
+        else if (entry.name0 !== name) (entry.names ??= []).push(name)
+      }
       ;(entry.props ??= []).push(name, value)
     },
     made(node, inst) {
@@ -531,12 +571,14 @@ const between = (
       // As on a mount, stale attributes go and properties are written before handlers.
       if (entry !== undefined) {
         entry.written = true
-        const { names, props } = entry
+        const { name0, names, props } = entry
         const element = node as Element
         if (element.hasAttributes()) {
           let defined: boolean | undefined
-          for (const name of element.getAttributeNames()) {
-            if (names?.includes(name) === true) continue
+          const attrNames = element.getAttributeNames()
+          for (let index = 0; index < attrNames.length; index++) {
+            const name = attrNames[index]!
+            if (name === name0 || names?.includes(name) === true) continue
             // Attributes on or inside a defined custom element stay.
             defined ??= inDefined(element)
             if (defined) break
@@ -549,7 +591,7 @@ const between = (
           }
         }
       }
-      if ((node as Element).localName === "form") {
+      if (entry?.form ?? ((node as Element).localName === "form")) {
         const env = inst.env
         if (
           inst.tree.served?.(inst) !== undefined && env.ctx === undefined &&
@@ -965,6 +1007,9 @@ export const decodeProps = <Props>(
           message: "the state has no ~props: render with includeProps: true"
         })
       )
-      : jsonCodecOf(component.props).decode(state["~props"]),
+      // Decoded when the effect runs, as the state may be read before then.
+      : Effect.suspend(() =>
+        jsonCodecOf(component.props).decode(state["~props"])
+      ),
     (issue) => new Schema.SchemaError(issue)
   ) as Effect.Effect<Props, Schema.SchemaError>

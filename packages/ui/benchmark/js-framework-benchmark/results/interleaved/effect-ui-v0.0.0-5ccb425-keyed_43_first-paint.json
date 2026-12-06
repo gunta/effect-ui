@@ -1,0 +1,16 @@
+{
+  "framework": "effect-ui-v0.0.0-5ccb425-keyed",
+  "keyed": true,
+  "benchmark": "43_first-paint",
+  "type": "size",
+  "values": {
+    "DEFAULT": {
+      "min": 498.3,
+      "max": 498.3,
+      "median": 498.3,
+      "mean": 498.3,
+      "stddev": null,
+      "values": [498.3]
+    }
+  }
+}

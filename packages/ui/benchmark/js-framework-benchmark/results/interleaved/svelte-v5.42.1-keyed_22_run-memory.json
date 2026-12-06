@@ -1,0 +1,16 @@
+{
+  "framework": "svelte-v5.42.1-keyed",
+  "keyed": true,
+  "benchmark": "22_run-memory",
+  "type": "memory",
+  "values": {
+    "DEFAULT": {
+      "min": 2.866891860961914,
+      "max": 2.866891860961914,
+      "median": 2.866891860961914,
+      "mean": 2.866891860961914,
+      "stddev": null,
+      "values": [2.866891860961914]
+    }
+  }
+}
