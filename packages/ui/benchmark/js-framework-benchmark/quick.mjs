@@ -46,12 +46,6 @@ const which = () => {
     return undefined
   }
 }
-const browser = await chromium.launch({
-  executablePath: args.chromium ?? process.env.CHROMIUM ?? which(),
-  headless: true,
-  args: ["--js-flags=--expose-gc"]
-})
-
 const has = (page, selector, text) =>
   page.waitForFunction(
     ([s, t]) => {
@@ -221,12 +215,17 @@ const sample = async (entry, name) => {
   const click = events.find((event) =>
     event.name === "EventDispatch" && event.args?.data?.type === "click"
   )
-  const commit = events.find((event) =>
-    event.name === "Commit" && event.ph === "X" && event.ts > click.ts
-  )
-  const end = commit === undefined
-    ? click.ts + click.dur
-    : commit.ts + commit.dur
+  if (click === undefined) {
+    throw new Error(`${entry} ${name}: no measured click in the trace`)
+  }
+  const commits = events.filter((event) =>
+    event.name === "Commit" && event.ph === "X" && event.pid === click.pid &&
+    event.ts >= click.ts + click.dur
+  ).sort((a, b) => a.ts - b.ts)
+  if (commits.length === 0) {
+    throw new Error(`${entry} ${name}: no renderer commit after the click`)
+  }
+  const end = commits[0].ts + commits[0].dur
   // Nested events overlap their parents: each moment is counted once.
   let script = 0
   let until = 0
@@ -237,7 +236,7 @@ const sample = async (entry, name) => {
     ).sort((a, b) => a.ts - b.ts)
   ) {
     const from = Math.max(event.ts, until)
-    const to = event.ts + event.dur
+    const to = Math.min(end, event.ts + event.dur)
     if (to > from) {
       script += to - from
       until = to
@@ -246,13 +245,31 @@ const sample = async (entry, name) => {
   return { script: script / 1000, total: (end - click.ts) / 1000 }
 }
 
-const median = (values) =>
-  [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]
+const median = (values) => {
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
 const samples = Number(args.samples)
+if (!Number.isSafeInteger(samples) || samples < 1) {
+  throw new Error("--samples must be a positive integer")
+}
+const names = args.ops?.split(",") ?? Object.keys(operations)
+for (const name of names) {
+  if (!Object.hasOwn(operations, name)) {
+    throw new Error(`Unknown operation: ${name}`)
+  }
+}
+const browser = await chromium.launch({
+  executablePath: args.chromium ?? process.env.CHROMIUM ?? which(),
+  headless: true,
+  args: ["--js-flags=--expose-gc"]
+})
+
 console.log(
   "operation".padEnd(12) + entries.map((entry) => entry.padStart(24)).join("")
 )
-for (const name of args.ops?.split(",") ?? Object.keys(operations)) {
+for (const name of names) {
   const results = new Map(entries.map((entry) => [entry, []]))
   for (let i = 0; i < samples; i++) {
     for (const entry of i % 2 === 0 ? entries : [...entries].reverse()) {
