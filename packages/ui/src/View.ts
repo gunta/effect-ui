@@ -332,6 +332,15 @@ export const isPlainTag = (tag: string): boolean => {
 }
 
 /**
+ * Whether sibling insertion can change an element's native group state before a copy is made.
+ *
+ * @internal
+ */
+export const hasGroupState = (tag: string): boolean =>
+  (tag.length === 7 && tag.toLowerCase() === "details") ||
+  (tag.length === 5 && tag.toLowerCase() === "input")
+
+/**
  * What `onMount` stores: the issued mount, with its name, its args and the
  * map from its result to a message.
  *
@@ -894,6 +903,8 @@ const leafOf = (
   if (byTag === undefined) leaves.set(attrs, byTag = new Map())
   let leaf = byTag.get(tag)
   if (leaf === undefined) {
+    // `h.el(tag)` can supply a fresh tag with the same shared attributes on every render.
+    if (byTag.size >= 1024) byTag.clear()
     byTag.set(
       tag,
       leaf = {
@@ -1193,63 +1204,25 @@ export const withFields = <B extends ElementBuilder<any, any, any, any>>(
   return out
 }
 
-/**
- * Marks a builder class, by a static field of its own, whose builders hold the
- * base class's fields and no other: its methods add none. Its builders are
- * copied without counting their fields. A subclass, which may add fields,
- * isn't marked by its parent's mark.
- *
- * @internal
- */
-export const baseFieldsOnly: unique symbol = Symbol.for(
-  "@effect/ui/View/baseFieldsOnly"
-)
-
-/**
- * A copy of a builder, with its class and every field it holds.
- *
- * A view copies a builder for each chain call, so the copy is what building a
- * view costs most. A builder that holds only the base class's fields is
- * copied by a constructor made for its class, which stores them one by one:
- * several times faster than a generic copy. A copy that constructor made, of
- * a class marked with `baseFieldsOnly` as the library's own are, is taken to
- * hold only those: the class's methods add none. Any other builder has its
- * fields counted, in case its class or its caller added one: a builder that
- * holds another field under a string key is copied generically. A field
- * under a symbol isn't looked for, as asking for a builder's symbols on
- * every copy cost about as much as the rest of building a view, so a copy
- * leaves it behind: a part's forward layer is in `~rare` for that reason.
- */
+/** Copies the seven base fields directly, falling back to an ordinary copy for extended builders. */
 const copyBuilder = <B extends ElementBuilder<any, any, any, any>>(
   builder: B
 ): B => {
-  const fast = (builder as any)[copied] as Copier | undefined
-  if (fast !== undefined) return new fast(builder) as B
-  const proto = Object.getPrototypeOf(builder)
   // Counted in place: `Object.keys` would make an array for every copy.
   let fields = 0
   for (const _ in builder) fields++
   if (fields === builderFields.length) {
+    const proto = Object.getPrototypeOf(builder)
     let copier = proto === lastProto ? lastCopier : copiers.get(proto)
     if (copier === undefined) {
-      copiers.set(
-        proto,
-        copier = makeCopier(
-          proto,
-          builder,
-          Object.hasOwn(proto.constructor, baseFieldsOnly)
-        )
-      )
+      copiers.set(proto, copier = makeCopier(proto, builder))
     }
     lastProto = proto
     lastCopier = copier
     if (copier !== null) return new copier(builder) as B
   }
-  return Object.assign(Object.create(proto), builder)
+  return Object.assign(Object.create(Object.getPrototypeOf(builder)), builder)
 }
-
-/** Set on the builders a marked copier makes. Not enumerable by `for...in`, so not counted. */
-const copied: unique symbol = Symbol("@effect/ui/View/copied")
 
 const builderFields = [
   "elementKey",
@@ -1277,8 +1250,7 @@ let lastCopier: Copier | null = null
  */
 const makeCopier = (
   proto: object,
-  first: ElementBuilder<any, any, any, any>,
-  marked: boolean
+  first: ElementBuilder<any, any, any, any>
 ): Copier | null => {
   for (const field of builderFields) {
     if (!Object.hasOwn(first, field)) return null
@@ -1294,7 +1266,6 @@ const makeCopier = (
     this.content = from.content
     this["~rare"] = from["~rare"]
     this.tag = from.tag
-    if (marked) (this as any)[copied] = copier
   }
   copier.prototype = proto
   return copier as unknown as Copier
@@ -1565,7 +1536,8 @@ const classOnly = (value: string): Readonly<Record<string, string>> => {
   return record
 }
 
-const extensions = new WeakMap<
+let extensionCount = 0
+let extensions = new WeakMap<
   object,
   Map<string, Map<string, Readonly<Record<string, string>>>>
 >()
@@ -1594,6 +1566,12 @@ const extended = (
     const made = assoc(record, name, value)
     if (byValue.size >= 32) return made
     byValue.set(value, out = markShared(made))
+    // Each shared extension can itself be extended. Bound the whole cache,
+    // including the branches reachable from a class that stays in use.
+    if (++extensionCount >= 2048) {
+      extensions = new WeakMap()
+      extensionCount = 0
+    }
   }
   return out
 }
@@ -1708,8 +1686,6 @@ export class ElementBuilder<
   in out HostNode = unknown,
   out Tag extends string = string
 > implements Pipeable.Pipeable {
-  /** @internal */
-  static readonly [baseFieldsOnly] = true
   /**
    * Passes the builder through functions in turn: `.pipe(f, g)` is
    * `pipe(builder, f, g)`, so a combinator chains like a method and the
@@ -2253,8 +2229,6 @@ export class ContainerBuilder<
   in out HostNode = unknown,
   out Tag extends string = string
 > extends ElementBuilder<Msg, R, Handlers, HostNode, Tag> {
-  /** @internal */
-  static override readonly [baseFieldsOnly] = true
   /**
    * Phantom: keeps `ContainerBuilder` through `WithRequirements`.
    *
@@ -2343,32 +2317,7 @@ export const shorthand = <
   const root = (...inputs: ReadonlyArray<Input<any, any>>) =>
     (root as any).children(...inputs)
   Object.setPrototypeOf(root, Object.getPrototypeOf(builder))
-  Object.assign(root, builder)
-  return markRoot(root as any)
-}
-
-/**
- * Marks a vocabulary's root builder, which every render shares and nothing
- * gives another field, to be copied as a copier's builders are when it holds
- * the base fields only. A `shorthand` root is marked already. Returns it.
- *
- * @internal
- */
-export const markRoot = <B extends ElementBuilder<any, any, any, any>>(
-  builder: B
-): B => {
-  const proto = Object.getPrototypeOf(builder)
-  if (!Object.hasOwn(proto.constructor, baseFieldsOnly)) return builder
-  let fields = 0
-  for (const _ in builder) fields++
-  if (fields === builderFields.length) {
-    let copier = copiers.get(proto)
-    if (copier === undefined) {
-      copiers.set(proto, copier = makeCopier(proto, builder, true))
-    }
-    if (copier !== null) (builder as any)[copied] = copier
-  }
-  return builder
+  return Object.assign(root, builder) as any
 }
 
 /**
@@ -2780,8 +2729,8 @@ const changedHint = (
 /**
  * `h.list`'s nodes for `items` when they are as many as the last render's,
  * with the same keys in the same order, and some changed in place: the last
- * render's nodes with those built again. `undefined` as soon as a key
- * differs, as when rows move. Only called when the selection didn't change.
+ * render's nodes with those built again. A mixed edit and reorder keeps
+ * the prefix already built and reconciles the remaining rows. Only called when the selection didn't change.
  */
 const inPlaceOf = (
   state: ListState,
@@ -2799,7 +2748,19 @@ const inPlaceOf = (
     if (before[index] === item) continue
     const itemKey = key(item)
     if (key(before[index]) !== itemKey) {
-      return out === undefined ? tradedOf(state, items, index) : undefined
+      if (out === undefined) return tradedOf(state, items, index)
+      // The prefix is already rendered. Reconcile just the suffix where the keys moved.
+      reuse(
+        state,
+        items,
+        key,
+        selected,
+        (next) => make(next, selected !== undefined && key(next) === selected),
+        changed,
+        out,
+        index
+      )
+      break
     }
     ;(out ??= nodes.slice())[index] = make(
       item,
@@ -2901,8 +2862,8 @@ const spliceOf = (
   return out
 }
 
-/** Whether `children` can take `input` as its nodes. @internal */
-export const isList = (
+/** Whether `children` can take `input` as its nodes. */
+const isList = (
   input: unknown
 ): input is ReadonlyArray<Node<any, any>> =>
   Array.isArray(input) && lists.has(input)
@@ -2940,15 +2901,16 @@ const reuse = (
   key: (item: unknown) => unknown,
   selected: unknown,
   build: (item: unknown) => Node<any, any>,
-  changed: Array<number> | undefined
+  changed: Array<number> | undefined,
+  out: Array<Node<any, any>> = new Array(items.length),
+  start = 0
 ): Array<Node<any, any>> => {
   const before = state.items
   const nodes = state.nodes
   const moved = selected !== state.selected
-  const out: Array<Node<any, any>> = new Array(items.length)
-  let from = 0
+  let from = start
   let byItem: Map<unknown, number> | undefined
-  for (let index = 0; index < items.length; index++) {
+  for (let index = start; index < items.length; index++) {
     const item = items[index]
     let was = -1
     if (from < before.length && before[from] === item) was = from++
@@ -3439,7 +3401,7 @@ const derivedWith = (
  * `h.list` returns, which the element holds: the layout around a list can be
  * a template, and a render patches only the list.
  *
- * A handler that only needs the template's values is written with
+ * With a framework view helper, a handler that only needs the template's values is written with
  * `h.handler((values, payload) => message)` in place of a slot. It reads the
  * values the element was last rendered with when its event fires, so a row
  * of a long list makes no message or function for it.
@@ -3637,6 +3599,14 @@ export interface TemplateDef {
   readonly kernel: TemplateKernel | undefined
 }
 
+const staticTemplateName = (name: string) => {
+  if (name.includes(slotMark)) {
+    throw new Error(
+      "View.template: tag, attribute and event names must be static"
+    )
+  }
+}
+
 const defineTemplate = (
   root: Node<any, any>,
   kernel: TemplateKernel | undefined
@@ -3692,6 +3662,8 @@ const defineTemplate = (
         `View.template: <${node.tag}> holds properties, a mount, a ref or a part, or is a form, a script or a custom element; put it in the view around the template`
       )
     }
+    staticTemplateName(node.tag)
+    if (hasGroupState(node.tag)) kernel = undefined
     const key = slotOf(node.elementKey)
     if (key !== undefined) {
       if (path.length > 0) {
@@ -3701,6 +3673,7 @@ const defineTemplate = (
     } else noSlot(node.elementKey, "in a key")
     let attrs: Record<string, string> | undefined
     for (const name in node.attrs) {
+      staticTemplateName(name)
       const value = node.attrs[name]!
       const slot = slotOf(value)
       if (slot === undefined) {
@@ -3718,20 +3691,34 @@ const defineTemplate = (
       attrs ??= { ...node.attrs }
       delete attrs[name]
     }
+    // The host resolves aliases in declaration order. Independent slot writes cannot
+    // preserve that order if two attributes could name the same HTML attribute.
+    if (attrs !== undefined && kernel !== undefined) {
+      const names = Object.keys(node.attrs)
+      if (
+        new Set(names.map((name) => name.toLowerCase())).size < names.length
+      ) kernel = undefined
+    }
     if (node.handlers !== noFields || node.eventOptions !== noFields) {
-      const handlers: Record<string, unknown> = {}
-      const slots: Record<string, string> = {}
+      const handlers: Record<string, unknown> = Object.create(null)
+      const slots: Record<string, string> = Object.create(null)
       let derived: Record<string, DerivedHandler> | undefined
       for (const name in node.handlers) {
+        staticTemplateName(name)
         const raw = node.handlers[name]
         const fn = derivedOf(raw)
         if (fn !== undefined) {
           handlers[name] = fn
-          ;(derived ??= {})[name] = fn
+          if (derived === undefined) {
+            derived = Object.create(null) as Record<string, DerivedHandler>
+          }
+          derived[name] = fn
         } else {
           const slot = slotOf(raw)
-          if (slot === undefined) handlers[name] = raw
-          else {
+          if (slot === undefined) {
+            noSlot(raw, "in a handler")
+            handlers[name] = raw
+          } else {
             handlers[name] = slot
             slots[name] = slot
           }

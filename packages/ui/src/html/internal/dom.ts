@@ -1108,8 +1108,15 @@ export const makeHost = (
     nextOf: (node) => node.nextSibling,
     clone: (node) => node.cloneNode(true),
     firstOf: (node) => node.firstChild,
-    kindOf: (node) =>
-      node.nodeType === 3 ? "#text" : (node as globalThis.Element).localName,
+    matchesTag(node, tag) {
+      if (tag === null) return node.nodeType === 3
+      const element = node as globalThis.Element
+      return svgTagSet.has(tag)
+        ? element.namespaceURI === SVG && element.localName === tag
+        : element.namespaceURI !== SVG &&
+          (element.localName === tag ||
+            element.localName === attributeName(tag, false))
+    },
     recOf: (node) => (node as unknown as Recorded)[record],
     pointsOf,
     row(node, rec) {

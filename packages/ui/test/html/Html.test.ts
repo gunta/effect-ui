@@ -164,6 +164,13 @@ describe("Html", () => {
       )
     })
 
+    it("keeps fields added to a builder across chain calls", () => {
+      const decorated = Object.assign(helper().button.class("action"), {
+        label: "Save"
+      })
+      assert.strictEqual(decorated.attr("type", "button").label, "Save")
+    })
+
     it("builders are values: a chain call leaves its receiver alone", () => {
       const h = helper()
       const base = h.button.attr("type", "button")

@@ -215,6 +215,7 @@ interface Held {
 
 interface Building {
   readonly node: Node
+  readonly form: boolean
   /** The attributes the view wants: the first, and the rest, which most elements don't have. */
   name0: string | undefined
   names: Array<string> | undefined
@@ -251,6 +252,7 @@ const between = (
   ) span.push(node)
   const stack: Array<Building> = [{
     node: container,
+    form: false,
     name0: undefined,
     names: undefined,
     present: 0,
@@ -463,6 +465,7 @@ const between = (
       }
       stack.push({
         node,
+        form: tag.toLowerCase() === "form",
         name0: undefined,
         names: undefined,
         present: 0,
@@ -570,7 +573,7 @@ const between = (
         // form's `attributes` may be a control of that name.
         if (
           element.hasAttributes() &&
-          (element.localName === "form" ||
+          (entry.form ||
             element.attributes.length !== present)
         ) {
           let defined: boolean | undefined
@@ -588,7 +591,7 @@ const between = (
           }
         }
       }
-      if ((node as Element).localName === "form") {
+      if (entry?.form ?? ((node as Element).localName === "form")) {
         const env = inst.env
         if (
           inst.tree.served?.(inst) !== undefined && env.ctx === undefined &&

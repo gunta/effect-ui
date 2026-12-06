@@ -192,6 +192,32 @@ describe("h.list in the browser", { concurrent: false }, () => {
       assert.strictEqual(input.value, "b")
     }).pipe(Effect.scoped))
 
+  it.effect("keeps uncontrolled inputs by position when unkeyed rows move or disappear", () =>
+    Effect.gen(function*() {
+      const row = (h: Html.H<Message>, item: Item) => h.li(h.input, item.label)
+      const App = Html.component({
+        name: "Inputs",
+        model: Schema.Array(Item),
+        message: Message
+      }).make({
+        init: () => itemsOf(1, 3),
+        update: ($, msg) => msg._tag === "Set" ? msg.items : $.model,
+        view: (h, items) => h.ul(h.list(items, { key: idOf }, row))
+      })
+      const box = yield* container
+      const root = yield* BrowserHost.mountEffect(App, {}, box)
+      const [a, b, c] = root.model()!
+      const inputs = box.querySelectorAll("input")
+      inputs[1]!.value = "typed in the middle"
+      for (const items of [[c!, b!, a!], [c!, a!], [b!, c!, a!]]) {
+        root.send(Message.Set({ items }))
+        yield* tick
+        assert.strictEqual(box.querySelector("input"), inputs[0])
+        assert.strictEqual(box.querySelectorAll("input")[1], inputs[1])
+        assert.strictEqual(inputs[1]!.value, "typed in the middle")
+      }
+    }).pipe(Effect.scoped))
+
   it.effect("builds new rows for items of new keys, and patches unkeyed rows in place", () =>
     Effect.gen(function*() {
       const { app, root, rows, send, check } = yield* mount
@@ -284,6 +310,30 @@ describe("h.list", () => {
     )
     assert.strictEqual(removed[0], next[0])
     assert.strictEqual(removed[1], next[2])
+  })
+
+  it("builds an edited row once when other rows move in the same render", () => {
+    const store: View.LazyStore = { lazy: undefined }
+    const h = View.makeHelper<never, {}>({}, undefined, undefined, "/L", store)
+    const calls: Array<number> = []
+    const row = (helper: typeof h, item: Item, selected: boolean) => {
+      calls.push(item.id)
+      return listRow(helper, item, selected)
+    }
+    const items = itemsOf(1, 3)
+    const options = { key: idOf, selected: 1 }
+    const first = h.list(items, options, row)
+    ;(store.lazy as View.Lazies).begin()
+    calls.length = 0
+    const next = h.list(
+      [{ ...items[0]!, label: "edited" }, items[2]!, items[1]!],
+      options,
+      row
+    )
+    assert.deepStrictEqual(calls, [1])
+    assert.notStrictEqual(next[0], first[0])
+    assert.strictEqual(next[1], first[2])
+    assert.strictEqual(next[2], first[1])
   })
 
   it("moves the selection off every row whose key is the selected one", () => {

@@ -134,6 +134,27 @@ const labelOf = (app: HTMLElement, index: number) =>
     .querySelector<HTMLElement>(".label a")!
 
 describe("rows built from a copy", { concurrent: false }, () => {
+  it.effect("preserves the nodes of copied rows with uppercase HTML tag names", () =>
+    Effect.gen(function*() {
+      const App = Html.component({
+        name: "Upper",
+        model: Schema.String,
+        message: Schema.String
+      }).make({
+        init: () => "initial",
+        update: (_, text) => text,
+        view: (h, text) =>
+          h.div(h.p(h.el("SPAN", text)), h.p(h.el("SPAN", text)))
+      })
+      const box = yield* container
+      const root = yield* BrowserHost.mountEffect(App, {}, box)
+      const span = box.querySelectorAll("span")[1]!
+      root.send("updated")
+      yield* tick
+      assert.strictEqual(box.querySelectorAll("span")[1], span)
+      assert.strictEqual(span.textContent, "updated")
+    }).pipe(Effect.scoped))
+
   for (const [variant, Table] of Object.entries(tables)) {
     it.effect(`${variant}: render, patch, move and dispatch like rows built one node at a time`, () =>
       Effect.gen(function*() {

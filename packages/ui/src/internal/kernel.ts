@@ -69,10 +69,9 @@ export interface Host<N = any> {
   readonly clone?: ((node: N) => N) | undefined
   readonly firstOf?: ((node: N) => N | null) | undefined
   /**
-   * With `clone`: what a node is, as a view names it: `"#text"` for text, an
-   * element's tag for an element.
+   * With `clone`: whether the host node has the given tag (`null` for text).
    */
-  readonly kindOf?: ((node: N) => string) | undefined
+  readonly matchesTag?: ((node: N, tag: string | null) => boolean) | undefined
   /** With `clone`: the record `setEvents` gave a node first. */
   readonly recOf?: ((node: N) => Rec | undefined) | undefined
   /**
@@ -1546,7 +1545,8 @@ const plainShape = (view: View.Node<any, any>): boolean => {
   if (
     view._tag !== "Element" ||
     (view as View.TemplateNode)["~t"] !== undefined ||
-    !View.isPlain(view) || !View.isPlainTag(view.tag)
+    !View.isPlain(view) || !View.isPlainTag(view.tag) ||
+    View.hasGroupState(view.tag)
   ) return false
   const children = view.children
   for (let index = 0; index < children.length; index++) {
@@ -1680,8 +1680,10 @@ export const kidsOf = (
     // record would patch the wrong element.
     if (
       child === null ||
-      host.kindOf!(child) !==
-        (view._tag === "Text" ? "#text" : (view as View.Element<any, any>).tag)
+      !host.matchesTag!(
+        child,
+        view._tag === "Text" ? null : (view as View.Element<any, any>).tag
+      )
     ) return rebuild(rec, prev)
     if (view._tag === "Text") {
       made[index] = new Rec(view, child, undefined, rec.inst)
@@ -2131,13 +2133,26 @@ export const patchKids = (
     olds!.length === hint.base.length &&
     inst.tree.restores !== true
   ) {
-    if (hint.changed === undefined) {
-      if (hint.traded !== undefined) {
+    if (hint.changed !== undefined) {
+      if (patchChanged(inst, olds!, views, hint.changed)) return
+    } else if (
+      hint.start === olds!.length || hint.start === views.length ||
+      !pairs(olds![hint.start]!.v, views[hint.start]!)
+    ) {
+      // Matching rows at the start of a splice or swap keep their DOM by position.
+      // Only bypass the ordinary diff when it would stop pairing here too.
+      if (hint.traded === undefined) {
+        rec.kids = patchSplice(inst, node, olds!, views, hint)
+        return
+      }
+      if (
+        keyOf(views[hint.start]!) !== undefined &&
+        keyOf(views[hint.traded]!) !== undefined
+      ) {
         patchTraded(inst, node, olds!, views, hint.start, hint.traded)
-      } else rec.kids = patchSplice(inst, node, olds!, views, hint)
-      return
+        return
+      }
     }
-    if (patchChanged(inst, olds!, views, hint.changed)) return
   }
   if (olds === undefined) {
     if (views.length > 0) rec.kids = createAll(inst, node, views)

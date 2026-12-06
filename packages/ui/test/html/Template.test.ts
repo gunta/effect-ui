@@ -965,6 +965,41 @@ describe("Html.template", { concurrent: false }, () => {
     )
   })
 
+  it.effect("resolves case-equivalent attributes in declaration order on mount and patch", () =>
+    Effect.gen(function*() {
+      const Box = Html.template<string, { readonly value: string | undefined }>(
+        (h, $) =>
+          h.div.attr("TITLE", $.value).attr("title", "fixed").children(
+            h.span.attr("title", "fallback").attr("TITLE", $.value)
+          )
+      )
+      const Shown = Html.component({
+        name: "Aliases",
+        model: Schema.String,
+        message: Schema.String
+      }).make({
+        init: () => "first",
+        update: (_, msg) => msg,
+        view: (_, value) => Box({ value: value || undefined })
+      })
+      const app = yield* container
+      const root = yield* BrowserHost.mountEffect(Shown, {}, app)
+      const check = (value: string) => {
+        assert.strictEqual(
+          app.firstElementChild!.getAttribute("title"),
+          "fixed"
+        )
+        assert.strictEqual(app.querySelector("span")!.title, value)
+      }
+      check("first")
+      root.send("second")
+      yield* tick
+      check("second")
+      root.send("")
+      yield* tick
+      check("fallback")
+    }).pipe(Effect.scoped))
+
   it("rejects a slot inside a larger value", () => {
     assert.throws(() =>
       Html.template<Message, { readonly name: string }>((h, $) =>
@@ -974,6 +1009,24 @@ describe("Html.template", { concurrent: false }, () => {
     assert.throws(() =>
       Html.template<Message, { readonly state: string }>((h, $) =>
         h.p.class("row", $.state)
+      )
+    )
+    assert.throws(() =>
+      Html.template<string, { readonly name: string }>((h, $) =>
+        h.button.on("click", "hello " + $.name)
+      )
+    )
+    assert.throws(() =>
+      Html.template<string, { readonly tag: string }>((h, $) => h.el($.tag))
+    )
+    assert.throws(() =>
+      Html.template<string, { readonly name: string }>((h, $) =>
+        h.div.attr($.name, "value")
+      )
+    )
+    assert.throws(() =>
+      Html.template<string, { readonly event: "click" }>((h, $) =>
+        h.button.on($.event, "fired")
       )
     )
     // Text after the slot, and two slots in one value.
