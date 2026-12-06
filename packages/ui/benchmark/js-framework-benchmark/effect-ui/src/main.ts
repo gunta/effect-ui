@@ -74,13 +74,18 @@ const Model = Schema.Struct({
 })
 type Model = typeof Model.Type
 
-const buildRows = (nextId: number, count: number): Array<Row> =>
-  Array.from({ length: count }, (_, index) => ({
-    id: nextId + index,
-    label: adjectives[random(adjectives.length)] + " " +
-      colours[random(colours.length)] + " " +
-      nouns[random(nouns.length)]
-  }))
+const buildRows = (nextId: number, count: number): Array<Row> => {
+  const rows: Array<Row> = new Array(count)
+  for (let index = 0; index < count; index++) {
+    rows[index] = {
+      id: nextId + index,
+      label: adjectives[random(adjectives.length)] + " " +
+        colours[random(colours.length)] + " " +
+        nouns[random(nouns.length)]
+    }
+  }
+  return rows
+}
 
 // MESSAGE
 
@@ -116,7 +121,7 @@ const update = (
     case "Add":
       return {
         ...model,
-        rows: [...model.rows, ...buildRows(model.nextId, 1000)],
+        rows: model.rows.concat(buildRows(model.nextId, 1000)),
         nextId: model.nextId + 1000
       }
     case "Update": {
@@ -130,7 +135,7 @@ const update = (
       return { ...model, rows: [], selected: 0 }
     case "SwapRows": {
       if (model.rows.length <= 998) return model
-      const rows = [...model.rows]
+      const rows = model.rows.slice()
       const row1 = rows[1]
       rows[1] = rows[998]
       rows[998] = row1
@@ -189,19 +194,20 @@ const jumbotron = (h: T) =>
 // A row is a template: built once, and rendered by copying its nodes and
 // writing the values that differ.
 const RowView = Html.template<Message, {
+  readonly id: number
   readonly key: string
   readonly label: string
   readonly selected: string | undefined
-  readonly select: Message
-  readonly remove: Message
 }>((h, $) =>
   h.tr.key($.key).class($.selected).children(
     h.td.class("col-md-1").children($.key),
     h.td.class("col-md-4").children(
-      h.a.on("click", $.select).children($.label)
+      h.a.on("click", h.handler(($) => Message.Select({ id: $.id }))).children(
+        $.label
+      )
     ),
     h.td.class("col-md-1").children(
-      h.a.on("click", $.remove).children(
+      h.a.on("click", h.handler(($) => Message.Remove({ id: $.id }))).children(
         h.span.class("glyphicon", "glyphicon-remove").attr(
           "aria-hidden",
           "true"
@@ -217,11 +223,10 @@ const idOf = (row: Row) => row.id
 // Built again only when its row or whether it's selected changes.
 const row = (_h: H, row: Row, selected: boolean) =>
   RowView({
+    id: row.id,
     key: String(row.id),
     label: row.label,
-    selected: selected ? "danger" : undefined,
-    select: Message.Select({ id: row.id }),
-    remove: Message.Remove({ id: row.id })
+    selected: selected ? "danger" : undefined
   })
 
 const preloadIcon = (h: T) =>
