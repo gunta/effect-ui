@@ -215,7 +215,10 @@ interface Held {
 
 interface Building {
   readonly node: Node
+  name0: string | undefined
   names: Array<string> | undefined
+  /** Distinct attributes confirmed present on `node` and wanted by the view. */
+  present: number
   /** The properties set on the node, as name/value pairs, written once its stale attributes are gone. */
   props: Array<unknown> | undefined
   /** Whether `made` has written the queued properties, so later ones are written directly. */
@@ -247,7 +250,9 @@ const between = (
   ) span.push(node)
   const stack: Array<Building> = [{
     node: container,
+    name0: undefined,
     names: undefined,
+    present: 0,
     props: undefined,
     written: false,
     last: edges[0],
@@ -441,6 +446,7 @@ const between = (
   const host: Kernel.Host<Node> = {
     ...base,
     // Adopting nodes, it creates each one.
+    append: undefined,
     clone: undefined,
     pointsOf: undefined,
     createElement(tag, props) {
@@ -457,7 +463,9 @@ const between = (
       }
       stack.push({
         node,
+        name0: undefined,
         names: undefined,
+        present: 0,
         props: undefined,
         written: false,
         last: undefined,
@@ -504,16 +512,34 @@ const between = (
       const entry = building(node)
       if (entry !== undefined) {
         const element = node as Element
-        const normalized = attributeOf(element, name)
-        if (normalized === undefined) return
-        if (
-          value !== undefined &&
-          url.blockedAttribute(element.localName, normalized, value)
-        ) {
-          value = undefined
+        let normalized: string | undefined
+        if (name === "class") {
+          normalized = "class"
+        } else {
+          normalized = attributeOf(element, name)
+          if (normalized === undefined) return
+          if (
+            value !== undefined &&
+            url.blockedAttribute(element.localName, normalized, value)
+          ) {
+            value = undefined
+          }
         }
-        if (value !== undefined) (entry.names ??= []).push(normalized)
         const served = element.getAttribute(normalized)
+        if (value !== undefined) {
+          let added = false
+          if (entry.name0 === undefined) {
+            entry.name0 = normalized
+            added = true
+          } else if (
+            entry.name0 !== normalized &&
+            (entry.names === undefined || !entry.names.includes(normalized))
+          ) {
+            ;(entry.names ??= []).push(normalized)
+            added = true
+          }
+          if (added && served !== null) entry.present++
+        }
         if (value === undefined ? served === null : served === value) return
         return base.setAttr(node, name, value, served ?? undefined)
       }
@@ -525,7 +551,10 @@ const between = (
         return writeProp(node, name, value)
       }
       // A controlled property keeps the attribute the server wrote for it.
-      if (base.controlled?.has(name) === true) (entry.names ??= []).push(name)
+      if (base.controlled?.has(name) === true) {
+        if (entry.name0 === undefined) entry.name0 = name
+        else if (entry.name0 !== name) (entry.names ??= []).push(name)
+      }
       ;(entry.props ??= []).push(name, value)
     },
     made(node, inst) {
@@ -534,12 +563,14 @@ const between = (
       // As on a mount, stale attributes go and properties are written before handlers.
       if (entry !== undefined) {
         entry.written = true
-        const { names, props } = entry
+        const { name0, names, present, props } = entry
         const element = node as Element
-        if (element.hasAttributes()) {
+        if (
+          element.hasAttributes() && element.attributes.length !== present
+        ) {
           let defined: boolean | undefined
           for (const name of element.getAttributeNames()) {
-            if (names?.includes(name) === true) continue
+            if (name === name0 || names?.includes(name) === true) continue
             // Attributes on or inside a defined custom element stay.
             defined ??= inDefined(element)
             if (defined) break

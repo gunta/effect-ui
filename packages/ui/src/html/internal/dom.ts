@@ -140,23 +140,39 @@ interface HostOptions {
   readonly step?: ((f: () => boolean) => boolean) | undefined
 }
 
+const noPoints: Array<globalThis.Node> = Object.freeze(
+  []
+) as unknown as Array<globalThis.Node>
+
 /**
- * The nodes of a template's copy `walk` reaches, with the root first, read
- * with the DOM's own properties.
+ * The nodes of a template's copy `walk` keeps, read with the DOM's own
+ * properties. Intermediate navigation nodes and the root aren't retained.
  */
 const pointsOf = (
   root: globalThis.Node,
   walk: View.TemplateDef["walk"]
 ): Array<globalThis.Node> => {
+  const keep = walk.keep
+  const kLen = keep.length
+  if (kLen === 0) return noPoints
   const from = walk.from
   const next = walk.next
-  const nodes: Array<globalThis.Node> = new Array(from.length + 1)
-  nodes[0] = root
-  for (let step = 0; step < from.length; step++) {
-    const node = nodes[from[step]!]!
-    nodes[step + 1] = next[step] === 0 ? node.firstChild! : node.nextSibling!
+  const fLen = from.length
+  const buf: Array<globalThis.Node> = new Array(fLen + 1)
+  buf[0] = root
+  for (let step = 0; step < fLen; step++) {
+    const node = buf[from[step]!]!
+    buf[step + 1] = next[step] === 0 ? node.firstChild! : node.nextSibling!
   }
-  return nodes
+  if (kLen === 4) {
+    return [buf[keep[0]!]!, buf[keep[1]!]!, buf[keep[2]!]!, buf[keep[3]!]!]
+  }
+  if (kLen === 2) return [buf[keep[0]!]!, buf[keep[1]!]!]
+  if (kLen === 1) return [buf[keep[0]!]!]
+  if (kLen === 3) return [buf[keep[0]!]!, buf[keep[1]!]!, buf[keep[2]!]!]
+  const out: Array<globalThis.Node> = new Array(kLen)
+  for (let index = 0; index < kLen; index++) out[index] = buf[keep[index]!]!
+  return out
 }
 
 /** @internal */
@@ -183,7 +199,7 @@ export const makeHost = (
     readonly event: Event
   } | undefined
   let scratch: CSSStyleDeclaration | undefined
-  const step = options.step ?? ((f) => f())
+  const step = options.step
   const remember = (node: globalThis.Node, state: FieldState | undefined) => {
     if (state === undefined) return
     let states = edits.get(node)
@@ -455,7 +471,8 @@ export const makeHost = (
     // passes on to that element.
     const handled = (row!.v as View.TemplateNode)["~t"].handled
     for (let index = 0; index < handled.length; index++) {
-      if (points[handled[index]!.point] === node) {
+      const pt = handled[index]!.point
+      if ((pt < 0 ? row!.node : points[pt]) === node) {
         foundRow = row
         return handled[index]!.target as never
       }
@@ -478,7 +495,13 @@ export const makeHost = (
     const handler = (rec?.v as View.Element<any, any> | undefined)
       ?.handlers[name]
     if (handler === undefined || row === undefined) return handler
-    const slot = (rec as unknown as View.TemplateTarget).slots[name]
+    const target = rec as unknown as View.TemplateTarget
+    const derived = target.derived?.[name]
+    if (derived !== undefined) {
+      const values = (row.v as View.TemplateNode).values
+      return (payload: unknown) => derived(values, payload)
+    }
+    const slot = target.slots[name]
     return slot === undefined
       ? handler
       : (row.v as View.TemplateNode).values[slot] as View.Handler<any, any>
@@ -518,7 +541,7 @@ export const makeHost = (
     const inst = (row ?? rec!).inst
     const options = (rec!.v as View.Element<any, any>).eventOptions[name]
     if (options?.preventDefault === "always") event?.preventDefault()
-    step(() => {
+    const run = (): boolean => {
       if (inst.closed) return false
       if (handler?.["~fire"] !== undefined) {
         return handler["~fire"](
@@ -532,7 +555,9 @@ export const makeHost = (
       sent(node, event, options)
       Kernel.send(inst, message, name)
       return true
-    })
+    }
+    if (step === undefined) run()
+    else step(run)
     return true
   }
 
@@ -738,6 +763,64 @@ export const makeHost = (
     const name = event.type
     const path = event.composedPath() as Array<Node>
     const custom = view !== null && event instanceof view.CustomEvent
+    if (name === "click" && !custom) {
+      for (let index = 0; index < path.length; index++) {
+        const node = path[index]!
+        if (node === container) return
+        const rec = targetOf(node)
+        const row = foundRow
+        const derived = row === undefined
+          ? undefined
+          : (rec as unknown as View.TemplateTarget).derived?.click
+        if (
+          derived !== undefined && step === undefined && derived.length <= 1
+        ) {
+          const inst = row!.inst
+          const opts = (rec!.v as View.Element<any, any>).eventOptions.click
+          if (opts?.preventDefault === "always") event.preventDefault()
+          const values = (row!.v as View.TemplateNode).values
+          const message = inst.message(derived, () => values)
+          if (message !== undefined) {
+            if (opts?.preventDefault === true) event.preventDefault()
+            Kernel.send(inst, message, "click")
+          }
+          return
+        }
+        const handler = handlerIn(rec, row, "click")
+        if (handler === undefined) continue
+        if (
+          step === undefined && typeof handler !== "function" &&
+          handler?.["~fire"] === undefined
+        ) {
+          const inst = (row ?? rec!).inst
+          const opts = (rec!.v as View.Element<any, any>).eventOptions.click
+          if (opts !== undefined) {
+            if (
+              opts.preventDefault === "always" ||
+              (!inst.closed && opts.preventDefault === true)
+            ) event.preventDefault()
+          }
+          if (!inst.closed) Kernel.send(inst, handler, "click")
+          return
+        }
+        const target = path[0] ?? event.target as Node
+        dispatch(
+          node,
+          "click",
+          () =>
+            payloadOf(
+              "click",
+              event,
+              target,
+              node as globalThis.Element,
+              lastPointer
+            ),
+          event
+        )
+        return
+      }
+      return
+    }
     if (name === "pointermove" && !custom) {
       return queueMove(event as PointerEvent, path)
     }
@@ -923,6 +1006,12 @@ export const makeHost = (
       return attrs
     },
     setAttr(node, name, value, previous) {
+      if (name === "class") {
+        if (value === undefined) {
+          ;(node as globalThis.Element).removeAttribute("class")
+        } else (node as globalThis.Element).setAttribute("class", value)
+        return
+      }
       const element = node as HTMLElement
       const normalized = attributeOf(element, name)
       if (normalized === undefined) return
@@ -1072,6 +1161,9 @@ export const makeHost = (
         }
       }
     },
+    append(parent: Node, node) {
+      parent.appendChild(node)
+    },
     remove(parent, node) {
       if (shown.size > 0) closeShownIn(node, true)
       parent.removeChild(node)
@@ -1090,7 +1182,9 @@ export const makeHost = (
     pointsOf,
     row(node, rec) {
       ;(node as unknown as Recorded)[rowRecord] = rec
-      const depth = (rec.v as View.TemplateNode)["~t"].depth
+    },
+    rowKey: rowRecord,
+    templateDepth(depth) {
       if (depth > templateDepth) templateDepth = depth
     },
     createContainer: () => document.createDocumentFragment(),

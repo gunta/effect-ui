@@ -2300,7 +2300,10 @@ export const component: Component.Define<Elements> = Component
  * @since 0.1.0
  */
 export const template = <Msg, Values extends Record<string, unknown>>(
-  build: (h: H<Msg>, $: Values) => View.Content<Msg, any>
+  build: (
+    h: H<Msg> & View.TemplateHelper<Msg, Values>,
+    $: Values
+  ) => View.Content<Msg, any>
 ): (
   values: Values
 ) => View.Element<Msg, View.Requirements<Values[keyof Values]>> =>

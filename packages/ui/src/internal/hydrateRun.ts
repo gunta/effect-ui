@@ -58,6 +58,7 @@ const methods = [
   "setProp",
   "made",
   "insert",
+  "append",
   "clone",
   "pointsOf"
 ] as const
@@ -102,18 +103,15 @@ const decode = (
   from: Saved,
   path: string,
   shipped?: queryCore.ShippedContext | undefined
-): Exit.Exit<Decoded, unknown> | Fiber.Fiber<Decoded, unknown> =>
-  runCodec(
-    Effect.provideService(
-      decodePage(
-        component as unknown as Component.Any,
-        from[path],
-        from["~reported"]?.[path]
-      ),
-      queryCore.Shipped,
-      shipped
-    )
+): Exit.Exit<Decoded, unknown> | Fiber.Fiber<Decoded, unknown> => {
+  const page = decodePage(
+    component as unknown as Component.Any,
+    from[path],
+    from["~reported"]?.[path]
   )
+  if (Exit.isExit(page)) return page as Exit.Exit<Decoded, unknown>
+  return runCodec(Effect.provideService(page, queryCore.Shipped, shipped))
+}
 
 const decodeRoot = (
   component: Kernel.Runnable,

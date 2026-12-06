@@ -191,6 +191,46 @@ describe("h.list in the browser", { concurrent: false }, () => {
       yield* tick
       assert.strictEqual(input.value, "b")
     }).pipe(Effect.scoped))
+
+  it.effect("replaces every row cleanly when keys are completely disjoint, and patches unkeyed rows in place", () =>
+    Effect.gen(function*() {
+      const { app, root, rows, send, check } = yield* mount
+      yield* send(Message.Set({ items: itemsOf(1, 5) }))
+      check()
+      const first = rows()
+      // Disjoint keys: every DOM node is replaced and handlers work.
+      yield* send(Message.Set({ items: itemsOf(100, 5) }))
+      check()
+      const second = rows()
+      for (let i = 0; i < 5; i++) assert.notStrictEqual(second[i], first[i])
+      app.querySelectorAll<HTMLElement>("button")[2]!.click()
+      yield* tick
+      assert.deepStrictEqual(root.model()!.picked, [102])
+
+      // Unkeyed rows: `replaceHint` must not discard existing nodes.
+      const unkeyedRow = (h: Html.H<Message>, item: Item) =>
+        h.li.children(h.span.children(item.label))
+      const Unkeyed = Html.component({
+        name: "Unkeyed",
+        model: Schema.Array(Item),
+        message: Message
+      }).make({
+        init: () => itemsOf(1, 3),
+        update: ($, msg) => msg._tag === "Set" ? msg.items : $.model,
+        view: (h, items) =>
+          h.ul.children(h.list(items, { key: idOf }, unkeyedRow))
+      })
+      const box = yield* container
+      const uRoot = yield* BrowserHost.mountEffect(Unkeyed, {}, box)
+      const beforeUnkeyed = [...box.querySelectorAll("li")]
+      uRoot.send(Message.Set({ items: itemsOf(50, 3) }))
+      yield* tick
+      assert.deepStrictEqual([...box.querySelectorAll("li")], beforeUnkeyed)
+      assert.strictEqual(
+        box.querySelector("ul")!.innerHTML,
+        "<li><span>item 50</span></li><li><span>item 51</span></li><li><span>item 52</span></li>"
+      )
+    }).pipe(Effect.scoped))
 })
 
 const listRow = (

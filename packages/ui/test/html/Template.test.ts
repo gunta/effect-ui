@@ -999,4 +999,128 @@ describe("Html.template", { concurrent: false }, () => {
       }>((h, $) => h.p.attr("title", $.first + $.last))
     )
   })
+
+  it.effect("h.handler derives messages from the row's latest values on click, with payload and hydration", () =>
+    Effect.gen(function*() {
+      const DerivedRow = Html.template<Message, {
+        readonly id: number
+        readonly key: string
+        readonly label: string
+        readonly state: string | undefined
+      }>((h, $) =>
+        h.li.key($.key).class($.state).children(
+          h.a.on(
+            "click",
+            h.handler((values, payload) =>
+              payload.button === 0
+                ? Message.Select({ id: values.id })
+                : undefined
+            ),
+            { preventDefault: true }
+          ).children($.label),
+          h.button.on(
+            "click",
+            h.handler((values) => Message.Remove({ id: values.id }))
+          ).children("x")
+        )
+      )
+      const derivedRow = (_h: unknown, item: Item, selected: boolean) =>
+        DerivedRow({
+          id: item.id,
+          key: String(item.id),
+          label: item.label,
+          state: selected ? "selected" : undefined
+        })
+      const DerivedList = Html.component({
+        name: "DerivedList",
+        model: Model,
+        message: Message
+      }).make({
+        init: () => ({ items: itemsOf(1, 3), selected: 0, seen: [] }),
+        update,
+        view: (h, model) =>
+          h.ul.children(
+            h.list(
+              model.items,
+              { key: idOf, selected: model.selected },
+              derivedRow
+            )
+          )
+      })
+      // Plain element view exposes a callable handler bound to the row's values.
+      const built = DerivedRow({
+        id: 9,
+        key: "9",
+        label: "nine",
+        state: undefined
+      })
+      const link = built.children[0] as View.Element<Message>
+      assert.isFunction(link.handlers.click)
+      assert.deepStrictEqual(
+        (link.handlers.click as (p: any) => any)({ button: 0 }),
+        Message.Select({ id: 9 })
+      )
+      assert.isUndefined(
+        (link.handlers.click as (p: any) => any)({ button: 2 })
+      )
+
+      // Browser mount, click, swap, replace, remove.
+      const app = yield* container
+      const root = yield* BrowserHost.mountEffect(DerivedList, {}, app)
+      const list = () => app.querySelector("ul")!
+      const click = new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        button: 0
+      })
+      list().children[1]!.querySelector("a")!.dispatchEvent(click)
+      assert.isTrue(click.defaultPrevented)
+      yield* tick
+      assert.strictEqual(root.model()!.selected, 2)
+      assert.deepStrictEqual(root.model()!.seen, ["select 2"])
+
+      // Ignoring event leaves default unprevented.
+      const ignored = new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        button: 2
+      })
+      list().children[0]!.querySelector("a")!.dispatchEvent(ignored)
+      assert.isFalse(ignored.defaultPrevented)
+      yield* tick
+      assert.deepStrictEqual(root.model()!.seen, ["select 2"])
+
+      // 1-arg derived handler (remove button) works after swap.
+      root.send(Message.Swap({ from: 0, to: 2 }))
+      yield* tick
+      list().children[0]!.querySelector<HTMLElement>("button")!.click()
+      yield* tick
+      assert.deepStrictEqual(
+        root.model()!.items.map((item) => item.id),
+        [2, 1]
+      )
+      assert.deepStrictEqual(root.model()!.seen, ["select 2", "remove 3"])
+
+      // Server rendering and hydration preserve derived handlers.
+      const rendered = yield* HtmlServer.renderToHtml(DerivedList, {})
+      const hydrated = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const el = document.createElement("div")
+          el.innerHTML = rendered.html
+          document.body.appendChild(el)
+          return el
+        }),
+        (el) => Effect.sync(() => el.remove())
+      )
+      const hRoot = yield* HtmlHydrate.hydrateEffect(
+        DerivedList,
+        {},
+        hydrated,
+        rendered.state
+      )
+      yield* hRoot.adopted
+      hydrated.querySelectorAll<HTMLElement>("li button")[1]!.click()
+      yield* tick
+      assert.deepStrictEqual(hRoot.model()!.seen, ["remove 2"])
+    }).pipe(Effect.scoped))
 })

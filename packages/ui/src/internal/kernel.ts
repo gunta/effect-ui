@@ -55,6 +55,8 @@ export interface Host<N = any> {
   readonly form?: ((node: N) => void) | undefined
   readonly setEvents: (node: N, record: Rec, first: boolean) => void
   readonly insert: (parent: N, node: N, before: N | null) => void
+  /** Appends a freshly created node that isn't in the document yet. */
+  readonly append?: ((parent: N, node: N) => void) | undefined
   readonly remove: (parent: N, node: N) => void
   readonly clear?: ((parent: N) => void) | undefined
   readonly createContainer?: (() => N) | undefined
@@ -89,6 +91,10 @@ export interface Host<N = any> {
    * the template's targets, finding the values in `record`.
    */
   readonly row?: ((node: N, record: Rec) => void) | undefined
+  /** With `row`: the DOM symbol property under which template roots store their record. */
+  readonly rowKey?: symbol | undefined
+  /** With `row`: notes the deepest handled element of a template rendered on this host. */
+  readonly templateDepth?: ((depth: number) => void) | undefined
   readonly commit?: (() => void) | undefined
   readonly unmounting?:
     | ((container: N, nodes: ReadonlyArray<N>) => void)
@@ -317,6 +323,7 @@ export interface Tree {
    */
   restores?: boolean | undefined
   dirty: Array<Instance>
+  flushTask?: (() => void) | undefined
   scheduled: boolean
   flushing: boolean
   closed: boolean
@@ -859,7 +866,7 @@ const applied = (
 export const wake = (tree: Tree): void => {
   if (tree.scheduled) return
   tree.scheduled = true
-  tree.schedule(() => flush(tree))
+  tree.schedule(tree.flushTask ??= () => flush(tree))
 }
 
 /** @internal */
@@ -955,11 +962,17 @@ const flushNow = (tree: Tree, from: bigint | undefined): void => {
       }
       continue
     }
-    tree.dirty = []
-    if (batch.length > 1) batch.sort(byDepth)
-    for (let index = 0; index < batch.length; index++) {
-      const inst = batch[index]!
+    if (batch.length === 1) {
+      const inst = batch[0]!
+      batch.length = 0
       if (inst.dirty && !inst.closed) renderDirty(inst)
+    } else {
+      tree.dirty = []
+      batch.sort(byDepth)
+      for (let index = 0; index < batch.length; index++) {
+        const inst = batch[index]!
+        if (inst.dirty && !inst.closed) renderDirty(inst)
+      }
     }
   }
   tree.scheduled = tree.flushing = false
@@ -1024,7 +1037,7 @@ export const authorOf = (inst: Instance): Instance =>
     ? inst.parent!
     : inst
 
-const start = (inst: Instance): Rec | undefined => {
+const start = (inst: Instance, likeChild?: Rec): Rec | undefined => {
   let first: Next
   const component = inst.component
   const outer = slot
@@ -1060,7 +1073,9 @@ const start = (inst: Instance): Rec | undefined => {
     let rendered: Rec
     by.writing++
     try {
-      rendered = create(by, tree)
+      rendered = likeChild !== undefined
+        ? createLike(by, likeChild, tree) ?? create(by, tree)
+        : create(by, tree)
       if (dev && shown !== fallbacks) checkShown(inst.path, [rendered])
     } catch (error) {
       fail(inst, "view", Cause.die(error), undefined, from)
@@ -1237,7 +1252,8 @@ const keeperOf = (view: View.Child<any, any>): Keeper | undefined =>
 export const mountChild = (
   owner: Instance,
   rec: Rec,
-  fresh?: boolean
+  fresh?: boolean,
+  likeChild?: Rec
 ): void => {
   const view = rec.v as View.Child<any, any>
   let component = view.component as any
@@ -1297,8 +1313,9 @@ export const mountChild = (
   owner.live++
   born.push(owner, rec)
   if (held !== undefined) rec.kids = [held]
-  else if (start(child) === undefined) rec.kids = [stand(child, child.failure!)]
-  else if (owner.closed) close(child)
+  else if (start(child, likeChild) === undefined) {
+    rec.kids = [stand(child, child.failure!)]
+  } else if (owner.closed) close(child)
 }
 
 /** @internal */
@@ -1455,25 +1472,72 @@ export const createAll = (
 ): Array<Rec> => {
   const host = inst.tree.host
   const kids: Array<Rec> = new Array(to - from)
+  const append = before === null ? host.append : undefined
   let like: Rec | undefined
+  let likeComp: unknown
+  let likeChild: Rec | undefined
   for (let index = from; index < to; index++) {
     const view = views[index]!
     const kernel = (view as View.TemplateNode)["~t"]?.kernel
     if (kernel !== undefined && host.pointsOf !== undefined) {
+      if (kernel.createMany !== undefined && to - index > 1) {
+        index = kernel.createMany(
+          inst,
+          parent,
+          views,
+          index,
+          to,
+          before,
+          kids,
+          from
+        ) - 1
+        like = undefined
+        continue
+      }
       const made = kids[index - from] = kernel.create(
         inst,
         view as View.TemplateNode
       ) as Rec
-      host.insert(parent, made.node, before)
+      if (append !== undefined) append(parent, made.node)
+      else host.insert(parent, made.node, before)
+      continue
+    }
+    if (
+      view._tag === "Child" && view.alive === undefined &&
+      host.clone !== undefined
+    ) {
+      const rec = kids[index - from] = new Rec(view, undefined, undefined, inst)
+      const comp = view.component
+      const childLike = comp === likeComp ? likeChild : undefined
+      mountChild(inst, rec, false, childLike)
+      const mounted = rec.inst
+      if (childLike === undefined && mounted !== inst) {
+        const rendered = mounted.rendered
+        if (rendered !== undefined && copies(rendered.v)) {
+          likeComp = comp
+          likeChild = rendered
+        }
+      }
+      if (
+        append !== undefined && rec.kids === undefined &&
+        mounted.rendered?.node !== undefined
+      ) {
+        append(parent, mounted.rendered.node)
+      } else place(host, parent, rec, before)
       continue
     }
     const copy = like === undefined ? undefined : createLike(inst, like, view)
     if (copy !== undefined) {
-      place(host, parent, kids[index - from] = copy, before)
+      kids[index - from] = copy
+      if (append !== undefined && copy.node !== undefined) {
+        append(parent, copy.node)
+      } else place(host, parent, copy, before)
     } else {
       const made = kids[index - from] = create(inst, view)
-      if (made.node !== undefined) host.insert(parent, made.node, before)
-      else place(host, parent, made, before)
+      if (made.node !== undefined) {
+        if (append !== undefined) append(parent, made.node)
+        else host.insert(parent, made.node, before)
+      } else place(host, parent, made, before)
       like = host.clone !== undefined && copies(made.v) ? made : undefined
     }
   }
@@ -2081,13 +2145,18 @@ export const patchKids = (
     olds!.length === hint.base.length &&
     inst.tree.restores !== true
   ) {
-    if (hint.changed === undefined) {
+    if (hint.replace === true) {
+      if (host.clear !== undefined && inst.live === 0) {
+        host.clear(node)
+        rec.kids = createAll(inst, node, views)
+        return
+      }
+    } else if (hint.changed === undefined) {
       if (hint.traded !== undefined) {
         patchTraded(inst, node, olds!, views, hint.start, hint.traded)
       } else rec.kids = patchSplice(inst, node, olds!, views, hint)
       return
-    }
-    if (patchChanged(inst, olds!, views, hint.changed)) return
+    } else if (patchChanged(inst, olds!, views, hint.changed)) return
   }
   if (olds === undefined) {
     if (views.length > 0) rec.kids = createAll(inst, node, views)
@@ -2136,6 +2205,23 @@ const patchChanged = (
     const prev = old.v
     const view = views[at]!
     if (prev === view) continue
+    if (old.points !== undefined) {
+      const def = (view as View.TemplateNode)["~t"]
+      if (
+        def !== undefined &&
+        (prev as View.TemplateNode)["~t"] === def &&
+        (prev as View.Element<any, any>).elementKey ===
+          (view as View.Element<any, any>).elementKey
+      ) {
+        def.kernel!.patch(
+          inst,
+          old,
+          prev as View.TemplateNode,
+          view as View.TemplateNode
+        )
+        continue
+      }
+    }
     if (!pairs(prev, view)) return false
     olds[at] = patchPaired(inst, old, prev, view)
   }
@@ -2338,7 +2424,16 @@ const patchList = (
       else last = to
     } else (gone ??= []).push(old)
   }
+  if (
+    whole && gone !== undefined && gone.length === olds.length &&
+    host.clear !== undefined && inst.live === 0
+  ) {
+    host.clear(parent)
+    return createAll(inst, parent, views, 0, views.length, after)
+  }
   let like: Rec | undefined
+  let likeComp: unknown
+  let likeChild: Rec | undefined
   for (let index = start; index <= end; index++) {
     const source = sources === undefined ? 0 : sources[index - start]!
     if (source !== 0) {
@@ -2346,6 +2441,23 @@ const patchList = (
       continue
     }
     const view = views[index]!
+    if (
+      view._tag === "Child" && view.alive === undefined &&
+      host.clone !== undefined
+    ) {
+      const rec = out[index] = new Rec(view, undefined, undefined, inst)
+      const comp = view.component
+      const childLike = comp === likeComp ? likeChild : undefined
+      mountChild(inst, rec, false, childLike)
+      if (childLike === undefined && rec.inst !== inst) {
+        const rendered = rec.inst.rendered
+        if (rendered !== undefined && copies(rendered.v)) {
+          likeComp = comp
+          likeChild = rendered
+        }
+      }
+      continue
+    }
     const copy = like === undefined ? undefined : createLike(inst, like, view)
     if (copy !== undefined) out[index] = copy
     else {
