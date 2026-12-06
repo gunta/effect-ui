@@ -89,44 +89,66 @@ export const layer = (
   inst: Kernel.Instance,
   view: View.Element<any, any>
 ): View.Element<any, any> => {
-  const owned = view.owned ?? []
-  const mount = view.mount !== undefined ||
-      owned.some((layer) => layer.mount !== undefined)
-    ? new Mounts(view.mount as any, owned) as unknown as View.Mount<any>
+  const owned = view.owned
+  const len = owned === undefined ? 0 : owned.length
+  let hasMount = view.mount !== undefined
+  if (!hasMount && len > 0) {
+    for (let i = 0; i < len; i++) {
+      if (owned![i]!.mount !== undefined) {
+        hasMount = true
+        break
+      }
+    }
+  }
+  const mount = hasMount
+    ? new Mounts(view.mount as any, owned ?? []) as unknown as View.Mount<any>
     : undefined
-  if (owned.length === 0) {
+  if (len === 0) {
+    return mount === undefined ? view : { ...view, mount }
+  }
+  if (
+    !dev && len === 1 && owned![0]!.handlers === View.noFields &&
+    view.handlers === View.noFields &&
+    owned![0]!.eventOptions === View.noFields &&
+    view.eventOptions === View.noFields
+  ) {
     return mount === undefined ? view : { ...view, mount }
   }
   const layers = [
-    ...(owned.length > 1
-      ? owned.slice().sort((a, b) => b.owner.path.length - a.owner.path.length)
-      : owned),
+    ...(len > 1
+      ? owned!.slice().sort((a, b) => b.owner.path.length - a.owner.path.length)
+      : owned!),
     view
   ]
   if (dev) checkLayers(inst, layers)
   let handlers: Record<string, Layered> | undefined
   let options: Record<string, Record<string, unknown>> | undefined
-  for (const layer of layers) {
-    const target = layer === view
+  for (let i = 0; i < layers.length; i++) {
+    const entry = layers[i]!
+    const target = entry === view
       ? inst
-      : (layer as View.Owned).owner as Kernel.Instance
-    for (const event in layer.handlers) {
-      ;((handlers ??= {})[event] ??= new Layered()).layers.push({
-        inst: target,
-        handler: layer.handlers[event],
-        options: layer.eventOptions[event] ?? View.noFields
-      })
+      : (entry as View.Owned).owner as Kernel.Instance
+    if (entry.handlers !== View.noFields) {
+      for (const event in entry.handlers) {
+        ;((handlers ??= {})[event] ??= new Layered()).layers.push({
+          inst: target,
+          handler: entry.handlers[event],
+          options: entry.eventOptions[event] ?? View.noFields
+        })
+      }
     }
-    for (const event in layer.eventOptions) {
-      const merged = (options ??= {})[event] ??= {}
-      const option = layer.eventOptions[event] as Record<string, unknown>
-      for (const key in option) {
-        const value = option[key]
-        if (
-          value !== undefined &&
-          (key !== "preventDefault" || value === "always" ||
-            (merged[key] !== "always" && merged[key] !== true))
-        ) merged[key] = value
+    if (entry.eventOptions !== View.noFields) {
+      for (const event in entry.eventOptions) {
+        const merged = (options ??= {})[event] ??= {}
+        const option = entry.eventOptions[event] as Record<string, unknown>
+        for (const key in option) {
+          const value = option[key]
+          if (
+            value !== undefined &&
+            (key !== "preventDefault" || value === "always" ||
+              (merged[key] !== "always" && merged[key] !== true))
+          ) merged[key] = value
+        }
       }
     }
   }
