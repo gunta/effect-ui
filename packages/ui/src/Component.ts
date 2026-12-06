@@ -4486,58 +4486,6 @@ const bindQueries = (
   )
 }
 
-class PartsHelperImpl {
-  declare readonly props: unknown
-  declare readonly "~owner": View.Owner
-  declare readonly "~running": View.Running | undefined
-  declare private _part: ((first: any, second?: any) => any) | undefined
-  declare private _id:
-    | ((name: string, key?: string | number) => string)
-    | undefined
-  constructor(
-    props: unknown,
-    owner: View.Owner,
-    running: View.Running | undefined
-  ) {
-    this.props = props
-    this["~owner"] = owner
-    this["~running"] = running
-    this._part = undefined
-    this._id = undefined
-  }
-  get isRunning(): (
-    command: Command.Definition.Any,
-    group?: unknown
-  ) => boolean {
-    const running = this["~running"]
-    return running === undefined
-      ? alwaysFalse
-      : (command: Command.Definition.Any, group?: unknown) =>
-        running(Command.nameOf(command), Command.groupKeyOf(command, group))
-  }
-  get id(): (name: string, key?: string | number) => string {
-    return this._id ??= (name: string, key?: string | number) =>
-      View.idOf(this["~owner"].path, name, key)
-  }
-  get part(): (first: any, second?: any) => any {
-    return this._part ??= (first: any, second?: any) =>
-      typeof first === "function"
-        ? View.makePart(this["~owner"], undefined, first)
-        : View.makePart(
-          this["~owner"],
-          typeof first === "string" ? [first] : first,
-          second
-        )
-  }
-  get child(): (component: Headless.Any, options: child.ComposeOptions) => any {
-    const owner = this["~owner"]
-    return (component: Headless.Any, options: child.ComposeOptions) =>
-      child.compose(owner, component, options)
-  }
-}
-
-const alwaysFalse = () => false
-
 const finish = (
   definition: Definition.Any,
   options: {
@@ -4671,11 +4619,32 @@ const finish = (
       parts: parts === undefined
         ? undefined
         : (model: unknown, props: unknown, context: PartsContext) => {
-          const p: any = new PartsHelperImpl(
+          const owner = context.owner
+          const p: any = {
             props,
-            context.owner,
-            context.running
-          )
+            isRunning: (
+              command: Command.Definition.Any,
+              group?: unknown
+            ): boolean =>
+              context.running === undefined
+                ? false
+                : context.running(
+                  Command.nameOf(command),
+                  Command.groupKeyOf(command, group)
+                ),
+            id: (name: string, key?: string | number) =>
+              View.idOf(owner.path, name, key),
+            part: (...args: ReadonlyArray<any>) =>
+              typeof args[0] === "function"
+                ? View.makePart(owner, undefined, args[0])
+                : View.makePart(
+                  owner,
+                  typeof args[0] === "string" ? [args[0]] : args[0],
+                  args[1]
+                ),
+            child: (component: Headless.Any, options: child.ComposeOptions) =>
+              child.compose(owner, component, options)
+          }
           if (bound !== undefined) {
             const opened = bound.context(model, props, context.queries)
             p.queries = opened.queries
